@@ -33,19 +33,11 @@ class AppStore extends ChangeNotifier {
   bool randomOffset = false;
   double latitudeOffset = 0;
   double longitudeOffset = 0;
-  String shareBaseUrl = '';
-  String authToken = '';
-  String accountName = '';
-  String testerTypeLabel = '';
   bool loaded = false;
   bool legalAccepted = false;
+  String updateSource = 'gitee';
   bool logDisabled = false;
   int historyExpirationDays = 7;
-
-  /// 稳定的设备标识（ANDROID_ID）。后端会把账号绑定到设备；
-  /// 每次登录随机生成会导致旧设备被记 wrong-device 并触发风控，所以这里生成一次后持久化。
-  String deviceId = '';
-  String deviceName = '';
 
   /// 上一次运行的路线 id 与「完成待提示」标记。
   String lastRouteId = '';
@@ -68,26 +60,6 @@ class AppStore extends ChangeNotifier {
       // Treat unavailable native storage as an empty local workspace.
     } catch (_) {
       // Invalid cached data should not prevent the app from opening.
-    }
-    if (deviceId.isEmpty) {
-      // 稳定设备标识：优先取原生 ANDROID_ID，拿不到再用持久化的 UUID。
-      var resolvedId = '';
-      var resolvedName = '';
-      try {
-        final info =
-            await _channel.invokeMethod<Map<dynamic, dynamic>>('deviceInfo');
-        resolvedId = info?['deviceId'] as String? ?? '';
-        resolvedName = info?['deviceName'] as String? ?? '';
-      } on MissingPluginException {
-        // 桌面/测试环境没有原生桥接。
-      } on PlatformException {
-        // 忽略，退回 UUID。
-      }
-      deviceId = resolvedId.isEmpty
-          ? DateTime.now().microsecondsSinceEpoch.toRadixString(16)
-          : resolvedId;
-      deviceName = resolvedName.isEmpty ? 'RunToolBox Flutter' : resolvedName;
-      await _persist();
     }
     loaded = true;
     notifyListeners();
@@ -120,24 +92,32 @@ class AppStore extends ChangeNotifier {
     recordIntervalSeconds =
         ((json['recordIntervalSeconds'] as num?)?.toInt() ?? 3).clamp(1, 3600);
     ptlEnabled = json['ptlEnabled'] as bool? ?? false;
-    dynamicIntensity = json['dynamicIntensity'] as bool? ?? true;
-    naturalPath = json['naturalPath'] as bool? ?? false;
-    naturalAltitude = json['naturalAltitude'] as bool? ?? false;
+    dynamicIntensity = rawSimulation == null
+        ? (json['dynamicIntensity'] as bool? ?? true)
+        : simulation.dynamicIntensity;
+    naturalPath = rawSimulation == null
+        ? (json['naturalPath'] as bool? ?? false)
+        : simulation.naturalPath;
+    naturalAltitude = rawSimulation == null
+        ? (json['naturalAltitude'] as bool? ?? false)
+        : simulation.naturalAltitude;
+    if (rawSimulation == null) {
+      simulation = simulation.copyWith(
+        dynamicIntensity: dynamicIntensity,
+        naturalPath: naturalPath,
+        naturalAltitude: naturalAltitude,
+      );
+    }
     walkSpeed = (json['walkSpeed'] as num?)?.toDouble() ?? 1.2;
     runSpeed = (json['runSpeed'] as num?)?.toDouble() ?? 3.6;
     bikeSpeed = (json['bikeSpeed'] as num?)?.toDouble() ?? 10;
     randomOffset = json['randomOffset'] as bool? ?? false;
     latitudeOffset = (json['latitudeOffset'] as num?)?.toDouble() ?? 0;
     longitudeOffset = (json['longitudeOffset'] as num?)?.toDouble() ?? 0;
-    shareBaseUrl = json['shareBaseUrl'] as String? ?? '';
-    authToken = json['authToken'] as String? ?? '';
-    accountName = json['accountName'] as String? ?? '';
-    testerTypeLabel = json['testerTypeLabel'] as String? ?? '';
-    deviceId = json['deviceId'] as String? ?? '';
-    deviceName = json['deviceName'] as String? ?? '';
     lastRouteId = json['lastRouteId'] as String? ?? '';
     completionPending = json['completionPending'] as bool? ?? false;
     legalAccepted = json['legalAccepted'] as bool? ?? false;
+    updateSource = json['updateSource'] == 'github' ? 'github' : 'gitee';
     logDisabled = json['logDisabled'] as bool? ?? false;
     historyExpirationDays =
         (json['historyExpirationDays'] as num?)?.toInt() ?? 7;
@@ -168,15 +148,10 @@ class AppStore extends ChangeNotifier {
         'randomOffset': randomOffset,
         'latitudeOffset': latitudeOffset,
         'longitudeOffset': longitudeOffset,
-        'shareBaseUrl': shareBaseUrl,
-        'authToken': authToken,
-        'accountName': accountName,
-        'testerTypeLabel': testerTypeLabel,
-        'deviceId': deviceId,
-        'deviceName': deviceName,
         'lastRouteId': lastRouteId,
         'completionPending': completionPending,
         'legalAccepted': legalAccepted,
+        'updateSource': updateSource,
         'logDisabled': logDisabled,
         'historyExpirationDays': historyExpirationDays,
       };
@@ -272,83 +247,17 @@ class AppStore extends ChangeNotifier {
     return jsonEncode(values.length == 1 ? values.first : values);
   }
 
-  Future<void> setRouteShared(
-    RouteDefinition route,
-    bool shared, {
-    String? shareId,
-  }) async {
-    final next = routes
-        .map((item) => item.id == route.id
-            ? item.copyWith(
-                shared: shared,
-                shareId: shareId ?? item.shareId,
-                sharedAt: shared ? DateTime.now() : item.sharedAt,
-              )
-            : item)
-        .toList(growable: false);
-    routes = List.unmodifiable(next);
-    notifyListeners();
-    await _persist();
-  }
-
-  /// 把共享路线保存到本地（保留来源/隐私标记，供模拟时决定是否遮罩）。
-  Future<RouteDefinition> addDownloadedRoute(RouteDefinition remote) async {
-    final now = DateTime.now();
-    final route = RouteDefinition(
-      id: 'local-${now.microsecondsSinceEpoch}',
-      name: remote.name,
-      createdAt: now,
-      updatedAt: now,
-      points: remote.points,
-      shared: true,
-      privacyMode: remote.privacyMode,
-      downloadedFromShared: true,
-      shareId: remote.shareId,
-      sharedAt: now,
-    );
-    routes = List.unmodifiable([route, ...routes]);
-    _addHistory(HistoryEntry(
-      title: remote.name,
-      detail: '下载共享路线',
-      createdAt: now,
-      kind: 'route',
-    ));
-    notifyListeners();
-    await _persist();
-    return route;
-  }
-
   Future<void> saveSimulation(SimulationConfig next) async {
     simulation = next;
+    dynamicIntensity = next.dynamicIntensity;
+    naturalPath = next.naturalPath;
+    naturalAltitude = next.naturalAltitude;
     notifyListeners();
     await _persist();
   }
 
-  Future<void> saveShareSession({
-    required String baseUrl,
-    required String token,
-    required String account,
-    String testerTypeLabel = '',
-  }) async {
-    shareBaseUrl = baseUrl.trim();
-    authToken = token.trim();
-    accountName = account.trim();
-    this.testerTypeLabel = testerTypeLabel.trim();
-    notifyListeners();
-    await _persist();
-  }
-
-  Future<void> setShareBaseUrl(String baseUrl) async {
-    shareBaseUrl = baseUrl.trim();
-    notifyListeners();
-    await _persist();
-  }
-
-  Future<void> clearShareSession() async {
-    shareBaseUrl = '';
-    authToken = '';
-    accountName = '';
-    testerTypeLabel = '';
+  Future<void> setUpdateSource(String source) async {
+    updateSource = source == 'github' ? 'github' : 'gitee';
     notifyListeners();
     await _persist();
   }
@@ -357,29 +266,6 @@ class AppStore extends ChangeNotifier {
     legalAccepted = true;
     notifyListeners();
     await _persist();
-  }
-
-  Future<int> mergeSharedRoutes(List<RouteDefinition> sharedRoutes) async {
-    final ids = routes.map((route) => route.id).toSet();
-    final shareIds = routes.map((route) => route.shareId).toSet();
-    final newRoutes = sharedRoutes
-        .where((route) =>
-            route.hasEnoughPoints &&
-            !route.privacyMode &&
-            !ids.contains(route.id) &&
-            !shareIds.contains(route.shareId))
-        .toList();
-    routes = List.unmodifiable([...newRoutes, ...routes]);
-    if (newRoutes.isNotEmpty) {
-      _addHistory(HistoryEntry(
-          title: '下载共享路线',
-          detail: '下载 ${newRoutes.length} 条路线',
-          createdAt: DateTime.now(),
-          kind: 'route'));
-    }
-    notifyListeners();
-    await _persist();
-    return newRoutes.length;
   }
 
   Future<void> saveNfcFields({

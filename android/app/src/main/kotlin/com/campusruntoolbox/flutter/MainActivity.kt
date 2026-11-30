@@ -24,7 +24,6 @@ import android.view.WindowManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import android.util.Base64
 import java.nio.charset.Charset
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -79,6 +78,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     private var pendingReverseResult: MethodChannel.Result? = null
     private var mockLocationStarted = false
     private var flutterPlatformChannel: MethodChannel? = null
+    private val updateManager by lazy { UpdateManager(this) }
 
     // ---- NFC 前台读取 ----
     // 用 enableReaderMode 监听贴卡，再通过 EventChannel 把读到的 payload 推给 Dart 的
@@ -113,6 +113,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         super.onCreate(savedInstanceState)
         requestRuntimePermissions()
         registerSimulationControlReceiver()
+        updateManager.register()
     }
 
     /**
@@ -177,6 +178,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
     override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "schoolrun/update").setMethodCallHandler(updateManager::handle)
         flutterEngine.platformViewsController.registry.registerViewFactory(
             "schoolrun/baidu_map",
             BaiduMapPlatformViewFactory(flutterEngine.dartExecutor.binaryMessenger),
@@ -188,20 +190,6 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                 "save" -> {
                     preferences.edit().putString(storageKey, call.arguments as? String ?: "{}").apply()
                     result.success(null)
-                }
-                "deviceInfo" -> {
-                    // 用 ANDROID_ID 作为 deviceId（后端按设备绑定账号）。
-                    val androidId = try {
-                        Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
-                    } catch (_: Exception) {
-                        ""
-                    }
-                    result.success(
-                        mapOf(
-                            "deviceId" to (androidId ?: ""),
-                            "deviceName" to (Build.BRAND + " " + Build.MODEL).trim(),
-                        ),
-                    )
                 }
                 else -> result.notImplemented()
 
@@ -269,10 +257,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                     }
                     result.success(true)
                 }
-                "startLocation" -> {
-                    startLocation()
-                    result.success(true)
-                }
+                "startLocation" -> result.success(startLocation())
                 "stopLocation" -> {
                     stopLocation()
                     result.success(true)
@@ -303,18 +288,6 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                     } catch (_: ActivityNotFoundException) {
                         pendingFileResult = null
                         pendingExportContent = null
-                        result.error("NO_FILE_PICKER", "系统没有可用的文件选择器", null)
-                    }
-                }
-                "pickWord" -> {
-                    pendingFileResult = result
-                    try {
-                        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                            type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                            addCategory(Intent.CATEGORY_OPENABLE)
-                        }, 4103)
-                    } catch (_: ActivityNotFoundException) {
-                        pendingFileResult = null
                         result.error("NO_FILE_PICKER", "系统没有可用的文件选择器", null)
                     }
                 }
@@ -477,10 +450,12 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                 if (ndef == null) {
                     null
                 } else {
-                    ndef.connect()
-                    val value = ndef.ndefMessage
-                    ndef.close()
-                    value
+                    try {
+                        ndef.connect()
+                        ndef.ndefMessage
+                    } finally {
+                        runCatching { ndef.close() }
+                    }
                 }
             } catch (_: Exception) {
                 null
@@ -595,8 +570,8 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         }
     }
 
-    private fun startLocation() {
-        if (locationClient != null) return
+    private fun startLocation(): Boolean {
+        if (locationClient != null) return true
         try {
             LocationClient.setAgreePrivacy(true)
             locationClient = LocationClient(applicationContext).also { client ->
@@ -628,8 +603,10 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                 client.locOption = option
                 client.start()
             }
+            return true
         } catch (_: Exception) {
-            locationSinks.toList().forEach { it.error("LOCATION_UNAVAILABLE", "百度定位服务不可用", null) }
+            stopLocation()
+            return false
         }
     }
 
@@ -745,6 +722,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
      */
     override fun onResume() {
         super.onResume()
+        updateManager.onResume()
         mainHandler.removeCallbacks(showOverlayRetry)
         hideRouteOverlayWindow()
         if (nfcReaderRequested && !nfcReaderEnabled) startNfcReader()
@@ -752,6 +730,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
     override fun onPause() {
         super.onPause()
+        updateManager.onPause()
         // 退到后台时关闭 reader mode，避免持续占用 NFC 硬件；回到前台按请求恢复。
         if (nfcReaderEnabled) {
             runCatching { NfcAdapter.getDefaultAdapter(this)?.disableReaderMode(this) }
@@ -767,6 +746,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     }
 
     override fun onDestroy() {
+        updateManager.unregister()
         mainHandler.removeCallbacks(showOverlayRetry)
         stopSensors()
         stopLocation()
@@ -778,9 +758,14 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         super.onDestroy()
     }
 
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        updateManager.onPermissionResult(requestCode, grantResults)
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != 4101 && requestCode != 4102 && requestCode != 4103) return
+        if (requestCode != 4101 && requestCode != 4102) return
         val callback = pendingFileResult
         pendingFileResult = null
         if (resultCode != RESULT_OK || data?.data == null) {
@@ -792,12 +777,6 @@ class MainActivity : FlutterActivity(), SensorEventListener {
             if (requestCode == 4101) {
                 val content = contentResolver.openInputStream(data.data!!)?.bufferedReader()?.use { it.readText() }
                 callback?.success(content)
-            } else if (requestCode == 4103) {
-                val bytes = contentResolver.openInputStream(data.data!!)?.use { it.readBytes() } ?: ByteArray(0)
-                callback?.success(mapOf(
-                    "filename" to (data.data?.lastPathSegment ?: "tip.docx"),
-                    "bytes" to Base64.encodeToString(bytes, Base64.NO_WRAP),
-                ))
             } else {
                 contentResolver.openOutputStream(data.data!!)?.bufferedWriter()?.use { it.write(pendingExportContent.orEmpty()) }
                 callback?.success(true)

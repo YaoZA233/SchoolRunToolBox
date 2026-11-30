@@ -1,7 +1,7 @@
 name: schoolrun_flutter
 description: RunToolBox route and NFC toolkit.
 publish_to: "none"
-version: 2.1.0+20100
+version: 2.1.1+20101
 
 environment:
   sdk: ">=3.4.0 <4.0.0"
@@ -9,6 +9,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  flutter_markdown_plus: ^1.0.12
 
 dev_dependencies:
   flutter_test:
@@ -17,3 +18,5 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/app_icon.png

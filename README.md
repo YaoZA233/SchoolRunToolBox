@@ -5,13 +5,13 @@
 **校园跑路线模拟与 NFC 调试工具箱**
 
 Flutter + Android 原生混合实现：在百度地图上绘制路线、注入模拟定位、
-读取 / 模拟 NFC，并通过可选的共享服务器分发路线、NFC 配置与模拟参数。
+读取 / 模拟 NFC，并在设备上管理路线和配置。
 
 [![Flutter](https://img.shields.io/badge/Flutter-3.41%2B-02569B?logo=flutter&logoColor=white)](https://flutter.dev)
 [![Dart](https://img.shields.io/badge/Dart-3.11%2B-0175C2?logo=dart&logoColor=white)](https://dart.dev)
 [![Android](https://img.shields.io/badge/Android-API%2024%2B-3DDC84?logo=android&logoColor=white)](https://developer.android.com)
 [![Tests](https://img.shields.io/badge/tests-11%20passed-brightgreen)](#测试)
-[![Version](https://img.shields.io/badge/version-2.1.0-blue)](pubspec.yaml)
+[![Version](https://img.shields.io/badge/version-2.1.1-blue)](pubspec.yaml)
 
 </div>
 
@@ -31,7 +31,6 @@ Flutter + Android 原生混合实现：在百度地图上绘制路线、注入�
 - [项目结构](#项目结构)
 - [配置项说明](#配置项说明)
 - [坐标系约定](#坐标系约定)
-- [共享服务器接口](#共享服务器接口)
 - [测试](#测试)
 - [常见问题](#常见问题)
 - [数据与隐私](#数据与隐私)
@@ -46,7 +45,6 @@ SchoolRunToolBox（应用名 **RunToolBox**）是一个 Android 端的路线与 
 - 用前台服务持续向系统注入模拟定位，并生成完整的 NMEA / 卫星状态；
 - 提供退出应用后仍可操作的路线悬浮小窗与系统悬浮摇杆；
 - 读取与模拟 NFC 标签；
-- 可选地连接自建共享服务器，分发路线、NFC 配置、模拟参数与使用提示。
 
 项目没有引入第三方 Flutter 包，Dart 侧只依赖 Flutter SDK；地图、定位注入、
 NFC、悬浮窗等能力全部通过 `MethodChannel` / `EventChannel` 由 Android 原生层实现。
@@ -86,15 +84,7 @@ NFC、悬浮窗等能力全部通过 `MethodChannel` / `EventChannel` 由 Androi
   读取后自动保存为当前配置。
 - 模拟 NFC：未开始模拟时登记，开始模拟后自动派发；运行中立即派发。
 - 派发三级回退：NDEF → 带包名 VIEW Intent → 浏览器，并返回三档结果提示。
-- 本地配置增删改查，共享 NFC 上传 / 搜索 / 下载。
-
-### 共享服务器与账号
-
-- 共享路线：列表、下载保存、下载并模拟、隐私路线直接模拟（不落盘）。
-- 共享模拟配置：搜索、拉取、应用、上传。
-- 使用提示：浏览、搜索、HTML 转纯文本展示、编辑 / 发布 / 删除、Word 导入。
-- 内部账号：登录 / 资料刷新 / 退出，使用稳定的 `ANDROID_ID` 作为设备标识。
-- 启动公告（`/api/client-config`）、QQ 群与 B 站入口。
+- 本地 NFC 配置增删改查。
 
 ### 其他
 
@@ -106,19 +96,16 @@ NFC、悬浮窗等能力全部通过 `MethodChannel` / `EventChannel` 由 Androi
 ```mermaid
 flowchart TB
   subgraph Dart["Flutter / Dart"]
-    UI["页面与交互<br/>main.dart · account_pages.dart"]
+    UI["页面与交互<br/>main.dart"]
     ENGINE["模拟引擎<br/>route_engine.dart"]
     STORE["本地状态<br/>store.dart"]
-    API["共享客户端<br/>share_api.dart"]
     MODEL["数据模型<br/>models.dart"]
     COORD["坐标转换<br/>coord.dart"]
     UI --> ENGINE
     UI --> STORE
-    UI --> API
     ENGINE --> MODEL
     ENGINE --> COORD
     STORE --> MODEL
-    API --> MODEL
   end
 
   subgraph Native["Android 原生"]
@@ -246,8 +233,6 @@ keyPassword=your-key-password
 2. 打开系统 **开发者选项 → 选择模拟位置信息应用 → RunToolBox**。
    应用内「我的 → 模拟定位权限」可直接查看状态并跳转。
 3. 授予定位、通知、悬浮窗权限（悬浮窗用于路线小窗与摇杆）。
-4. 在「我的 → 共享中心」填写共享服务器地址（可选），例如 `http://10.0.2.2:8000/`。
-   浏览、下载、上传路线 / NFC 不需要登录；编辑使用提示需要内部账号。
 
 ### 推荐使用流程
 
@@ -264,12 +249,10 @@ keyPassword=your-key-password
 SchoolRunToolBox/
 ├── lib/
 │   ├── main.dart                  # 应用入口、页面与交互
-│   ├── account_pages.dart         # 内部账号登录 / 资料页
-│   ├── models.dart                # 路线 / 模拟 / NFC / 共享 / 账号模型
+│   ├── models.dart                # 路线 / 模拟 / NFC 模型
 │   ├── route_engine.dart          # 模拟引擎与路线编辑算法
 │   ├── coord.dart                 # WGS-84 / GCJ-02 / BD-09 转换
-│   ├── store.dart                 # 本地快照、设备 ID、登录态、历史
-│   └── share_api.dart             # 共享服务器 HTTP 客户端
+│   └── store.dart                 # 本地快照与历史
 ├── test/
 │   ├── coord_test.dart            # 坐标转换 / 步数联动 / 结束条件
 │   └── route_engine_test.dart     # 路线距离 / 插点 / 模拟推进
@@ -312,43 +295,10 @@ SchoolRunToolBox/
 
 - Dart 侧、本地快照、路线编辑与百度地图绘制统一使用 **BD-09**，绘制时直接透传。
 - 仅在向系统注入模拟定位、生成 NMEA 时转换为 **WGS-84**。
-- 上传共享后端时同时提交 BD-09 与 WGS-84 两套坐标，便于其它端直接读取。
+- 路线导出时同时写入 BD-09 与 WGS-84 两套坐标，便于其它端读取。
 - `wgs84ToBd09()` 只用于「输入只有 WGS-84」的导入场景，不要接回显示链路。
 
 完整说明、历史 Bug 与实测偏移量见 [`docs/coordinate-system.md`](docs/coordinate-system.md)。
-
-## 共享服务器接口
-
-共享服务器是可选的，不配置也不影响本地功能。客户端按以下约定访问
-`<baseUrl>/api/...`，列表响应包装为 `{items:[...]}`，详情响应包装为 `{data:{...}}`。
-
-<details>
-<summary>展开接口一览</summary>
-
-| 方法 | 路径 | 说明 | 令牌 |
-| --- | --- | --- | --- |
-| GET | `/api/client-config` | 启动公告、QQ 群、B 站入口 | 否 |
-| POST | `/api/auth/login` | 内部账号登录 | 否 |
-| GET | `/api/auth/me` | 当前账号资料 | 是 |
-| GET | `/api/shared/routes` | 共享路线列表 | 否 |
-| GET | `/api/shared/routes/{id}` | 共享路线详情 | 否 |
-| POST | `/api/shared/routes` | 上传路线（BD-09 + WGS-84） | 可选 |
-| GET | `/api/shared/nfc` | 共享 NFC 列表 | 否 |
-| POST | `/api/shared/nfc` | 上传 NFC 配置 | 否 |
-| GET | `/api/shared/simulation-configs?q=` | 搜索共享模拟配置 | 否 |
-| GET | `/api/shared/simulation-configs/{id}` | 模拟配置详情 | 否 |
-| POST | `/api/shared/simulation-configs` | 上传模拟配置 | 否 |
-| GET | `/api/tips?q=&page=&pageSize=` | 使用提示列表 | 否 |
-| GET | `/api/tips/{id}` | 提示详情 | 否 |
-| POST | `/api/tips` | 新建提示 | 是 |
-| PUT | `/api/tips/{id}` | 更新提示 | 是 |
-| DELETE | `/api/tips/{id}` | 删除提示 | 是 |
-| POST | `/api/tips/import-word` | 导入 Word 文档 | 可选 |
-
-</details>
-
-应用允许明文 HTTP（`usesCleartextTraffic="true"`），便于在局域网内直连自建服务；
-正式部署建议使用 HTTPS。
 
 ## 测试
 
@@ -393,14 +343,6 @@ flutter test      # 单元测试：11 个用例全部通过
 单独允许后台悬浮窗与自启动。回到本应用时路线小窗会自动收起，属正常行为。
 </details>
 
-<details>
-<summary><b>共享中心请求失败</b></summary>
-
-- 地址需带协议，例如 `http://192.168.1.10:8000/`；
-- 手机与服务器需在同一网络，或在服务器侧放行端口；
-- 服务端需实现[上表](#共享服务器接口)中的接口；
-- 应用已允许明文 HTTP，若使用 HTTPS 请确保证书受系统信任。
-</details>
 
 <details>
 <summary><b>NFC 读不到标签</b></summary>
@@ -428,8 +370,6 @@ flutter test      # 单元测试：11 个用例全部通过
 
 - 路线、设置、历史、NFC 配置默认只保存在本机（`SharedPreferences`），不使用云端同步。
 - 应用不包含统计、广告或第三方追踪 SDK。
-- 只有当你主动配置并访问「共享服务器」时，相关数据才会发送到你指定的服务端。
-- 设备标识使用稳定的 `ANDROID_ID`，仅用于内部账号的设备绑定。
 
 ## 第三方组件
 

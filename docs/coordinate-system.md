@@ -58,7 +58,6 @@
 | `JoystickOverlayService.kt` | BD-09 | BD-09 | 无（按米增量推进） |
 | `models.dart` `RoutePoint.toJson` | BD-09 | BD-09 + WGS-84 双字段 | `bd09ToWgs84()` |
 | `models.dart` `RoutePoint.fromJson` | 优先 BD-09，缺失时用 WGS-84 | BD-09 | 仅 WGS 输入时 `wgs84ToBd09()` |
-| `share_api.dart` 上传路线 | BD-09 | BD-09 + WGS-84 | `bd09ToWgs84()` |
 | `MockLocationService.kt` `inject()` | BD-09 | **WGS-84** | ✅ `CoordinateConverter.bd09ToWgs84()` |
 | `CompleteNmea.kt` | WGS-84 | NMEA 语句 | 无 |
 

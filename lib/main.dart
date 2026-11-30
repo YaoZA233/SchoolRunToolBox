@@ -1,23 +1,21 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'account_pages.dart';
 import 'models.dart';
 import 'route_engine.dart';
 import 'store.dart';
-import 'share_api.dart';
+import 'update.dart';
 
-const _ink = Color(0xFF1E2B27);
-const _muted = Color(0xFF6E7C76);
-const _canvas = Color(0xFFF4F6F2);
+const _ink = Color(0xFF202633);
+const _muted = Color(0xFF667183);
+const _canvas = Color(0xFFF8F9FC);
 const _card = Color(0xFFFFFFFF);
-const _coral = Color(0xFFE76F51);
-const _teal = Color(0xFF39786B);
-const _line = Color(0xFFDCE4DE);
+const _coral = Color(0xFF4164AA);
+const _teal = Color(0xFF365DA8);
+const _line = Color(0xFFE2E7F0);
 
 /// 悬浮窗按键发来的模拟控制指令（`pause` / `resume`）。
 /// 原生侧收到广播后经 `schoolrun/platform` 的 `simulationControl` 转发到这里，
@@ -60,13 +58,13 @@ class _SchoolRunAppState extends State<SchoolRunApp> {
         builder: (context, _) => MaterialApp(
           debugShowCheckedModeBanner: false,
           title: 'RunToolBox',
-          theme: _theme,
+          theme: appTheme,
           home: AppShell(store: store),
         ),
       );
 }
 
-final _theme = ThemeData(
+final appTheme = ThemeData(
   useMaterial3: true,
   scaffoldBackgroundColor: _canvas,
   colorScheme: ColorScheme.fromSeed(
@@ -75,16 +73,41 @@ final _theme = ThemeData(
   ).copyWith(
     primary: _teal,
     onPrimary: Colors.white,
-    secondary: _coral,
+    secondary: _teal,
+    secondaryContainer: const Color(0xFFE4EBF8),
+    onSecondaryContainer: const Color(0xFF243D69),
+    primaryContainer: const Color(0xFFE0E9FA),
+    onPrimaryContainer: const Color(0xFF183B78),
+    surfaceContainerLow: const Color(0xFFF0F3F9),
     surface: _card,
     onSurface: _ink,
     outline: _line,
+  ),
+  visualDensity: VisualDensity.standard,
+  textTheme: const TextTheme(
+    headlineMedium: TextStyle(
+        fontSize: 27, fontWeight: FontWeight.w700, letterSpacing: -.4),
+    headlineSmall: TextStyle(fontSize: 24, fontWeight: FontWeight.w600),
+    titleLarge: TextStyle(fontSize: 21, fontWeight: FontWeight.w600),
+    titleMedium: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+  ),
+  dividerTheme: const DividerThemeData(color: _line, thickness: 1),
+  listTileTheme: const ListTileThemeData(
+    iconColor: _teal,
+    contentPadding: EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+  ),
+  snackBarTheme: const SnackBarThemeData(
+    behavior: SnackBarBehavior.floating,
+    backgroundColor: Color(0xFF30343C),
+    contentTextStyle: TextStyle(color: Colors.white, fontSize: 14),
   ),
   appBarTheme: const AppBarTheme(
     backgroundColor: _canvas,
     foregroundColor: _ink,
     elevation: 0,
     centerTitle: false,
+    titleTextStyle:
+        TextStyle(color: _ink, fontSize: 22, fontWeight: FontWeight.w600),
   ),
   inputDecorationTheme: InputDecorationTheme(
     filled: true,
@@ -104,8 +127,8 @@ final _theme = ThemeData(
     ),
   ),
   navigationBarTheme: const NavigationBarThemeData(
-    backgroundColor: _card,
-    indicatorColor: Color(0xFFD9ECE5),
+    backgroundColor: _canvas,
+    indicatorColor: Color(0xFFDFE8F9),
     labelTextStyle: WidgetStatePropertyAll(
       TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
     ),
@@ -118,6 +141,7 @@ final _theme = ThemeData(
       borderRadius: BorderRadius.circular(16),
       side: const BorderSide(color: _line),
     ),
+    clipBehavior: Clip.antiAlias,
   ),
 );
 
@@ -133,8 +157,7 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> {
   int index = 0;
   bool _consentShown = false;
-  bool _noticeChecked = false;
-  int _noticeAttempts = 0;
+  final _nfcPageKey = GlobalKey<_NfcPageState>();
 
   @override
   void initState() {
@@ -157,7 +180,7 @@ class _AppShellState extends State<AppShell> {
             );
           }
         } else if (mounted) {
-          setState(() => index = 1);
+          _selectTab(1);
         }
       }
       return null;
@@ -166,8 +189,20 @@ class _AppShellState extends State<AppShell> {
     // Show consent dialog after first frame
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scheduleConsent();
-      _scheduleNoticeCheck();
+      _scheduleUpdateCheck();
     });
+  }
+
+  void _scheduleUpdateCheck() async {
+    // 等待本地设置和启动弹窗；用户未同意协议时不发起更新请求。
+    await Future<void>.delayed(const Duration(seconds: 3));
+    while (mounted &&
+        (!widget.store.loaded || ModalRoute.of(context)?.isCurrent == false)) {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    }
+    if (mounted && widget.store.legalAccepted) {
+      await checkForUpdates(context, widget.store.updateSource, silent: true);
+    }
   }
 
   /// 等本地快照加载完成再决定要不要弹协议：快照里的 legalAccepted 是用户上次点过
@@ -182,59 +217,6 @@ class _AppShellState extends State<AppShell> {
     }
     if (widget.store.legalAccepted) return;
     _showConsent();
-  }
-
-  /// 启动后拉取服务器公告（`GET /api/client-config`）。公告是可选能力：
-  /// 未配置服务器、网络失败或后端没写公告时都静默跳过，不打扰用户。
-  void _scheduleNoticeCheck() {
-    if (_noticeChecked || !mounted) return;
-    if (!widget.store.loaded) {
-      if (_noticeAttempts >= 40) return;
-      _noticeAttempts++;
-      Future<void>.delayed(const Duration(milliseconds: 250), () {
-        if (mounted) _scheduleNoticeCheck();
-      });
-      return;
-    }
-    _noticeChecked = true;
-    if (widget.store.shareBaseUrl.isEmpty) return;
-    Future<void>(() async {
-      try {
-        final config = await ShareApi(widget.store.shareBaseUrl).clientConfig();
-        if (!mounted || !config.hasNotice) return;
-        await showDialog<void>(
-          context: context,
-          builder: (context) => AlertDialog(
-            title: Text(config.noticeTitle.isEmpty ? '公告' : config.noticeTitle),
-            content: SingleChildScrollView(
-              child: Text(config.noticeMessage,
-                  style: const TextStyle(height: 1.55)),
-            ),
-            actions: [
-              if (config.bilibiliUrl.isNotEmpty)
-                TextButton(
-                  onPressed: () {
-                    const MethodChannel('schoolrun/platform')
-                        .invokeMethod<bool>(
-                      'openUrl',
-                      {'url': config.bilibiliUrl},
-                    );
-                  },
-                  child: Text(config.bilibiliText.isEmpty
-                      ? '打开链接'
-                      : config.bilibiliText),
-                ),
-              FilledButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('知道了'),
-              ),
-            ],
-          ),
-        );
-      } catch (_) {
-        // 公告失败不影响启动。
-      }
-    });
   }
 
   Future<void> _showConsent() async {
@@ -286,30 +268,46 @@ class _AppShellState extends State<AppShell> {
     }
   }
 
+  void _selectTab(int value) {
+    setState(() => index = value);
+    // IndexedStack keeps this page alive; keep its visible state in sync
+    // with the native reader whenever navigation changes.
+    _nfcPageKey.currentState?._setReaderEnabled(value == 3);
+  }
+
   @override
   Widget build(BuildContext context) {
     final pages = [
       HomePage(
         store: widget.store,
-        onNavigate: (value) => setState(() => index = value),
+        onNavigate: _selectTab,
       ),
       MapWorkbenchPage(store: widget.store),
       RouteLibraryPage(store: widget.store),
-      NfcPage(store: widget.store),
+      NfcPage(key: _nfcPageKey, store: widget.store),
       MinePage(store: widget.store),
     ];
     return Scaffold(
-      body: IndexedStack(index: index, children: pages),
+      body: IndexedStack(
+        index: index,
+        children: [
+          for (var i = 0; i < pages.length; i++)
+            if (i == 1)
+              pages[i]
+            else
+              AnimatedOpacity(
+                opacity: index == i ? 1 : 0,
+                duration: MediaQuery.disableAnimationsOf(context)
+                    ? Duration.zero
+                    : const Duration(milliseconds: 180),
+                curve: Curves.easeOut,
+                child: pages[i],
+              ),
+        ],
+      ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: index,
-        onDestinationSelected: (value) {
-          setState(() => index = value);
-          // NFC 页在 IndexedStack 里不会 dispose，切走时必须关掉 reader mode，
-          // 否则会一直占用 NFC 硬件、拦截系统贴卡行为。
-          const MethodChannel('schoolrun/platform').invokeMethod<bool>(
-            value == 3 ? 'startNfcReader' : 'stopNfcReader',
-          );
-        },
+        onDestinationSelected: _selectTab,
         destinations: const [
           NavigationDestination(
             icon: Icon(Icons.home_outlined),
@@ -350,310 +348,169 @@ class HomePage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final recent = store.routes.take(3).toList();
     return SafeArea(
-      child: CustomScrollView(
-        slivers: [
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
-            sliver: SliverToBoxAdapter(
-              child: _TopBar(onSettings: () => onNavigate(4)),
-            ),
-          ),
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
-            sliver: SliverToBoxAdapter(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'RunToolBox',
-                    style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                          fontWeight: FontWeight.w800,
-                          color: _ink,
-                        ),
-                  ),
-                  const SizedBox(height: 6),
-                  const Text(
-                    '把路线、定位和 NFC 配置放在一个顺手的工作台里。',
-                    style: TextStyle(color: _muted, height: 1.45),
-                  ),
-                  const SizedBox(height: 20),
-                  _StatusHero(
-                    routeCount: store.routes.length,
-                    onTap: () => onNavigate(2),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(20, 24, 20, 0),
-            sliver: SliverToBoxAdapter(
-              child: _SectionTitle(
-                title: '常用入口',
-                action: '查看全部',
-                onTap: () => onNavigate(2),
-              ),
-            ),
-          ),
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
-            sliver: SliverToBoxAdapter(
-              child: Row(
-                children: [
-                  Expanded(
-                    child: _QuickAction(
-                      icon: Icons.add_road,
-                      label: '绘制路线',
-                      detail: '在地图上添加路线点',
-                      color: _teal,
-                      onTap: () =>
-                          _open(context, RouteEditorPage(store: store)),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: _QuickAction(
-                      icon: Icons.play_circle_outline,
-                      label: '路线模拟',
-                      detail: '按速度或步频运行',
-                      color: _coral,
-                      onTap: () => _open(
-                        context,
-                        RouteLibraryPage(store: store, simulationOnly: true),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
-            sliver: SliverToBoxAdapter(
-              child: Row(
-                children: [
-                  Expanded(
-                    child: _QuickAction(
-                      icon: Icons.nfc,
-                      label: 'NFC 工具',
-                      detail: '读取、模拟和管理配置',
-                      color: const Color(0xFF6674B7),
-                      onTap: () => onNavigate(3),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: _QuickAction(
-                      icon: Icons.menu_book_outlined,
-                      label: '操作提示',
-                      detail: '查看完整使用说明',
-                      color: const Color(0xFFB77B43),
-                      onTap: () => _open(context, TipsPage(store: store)),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(20, 28, 20, 12),
-            sliver: SliverToBoxAdapter(
-              child: _SectionTitle(
-                title: '最近路线',
-                action: recent.isEmpty ? null : '路线库',
-                onTap: recent.isEmpty ? null : () => onNavigate(2),
-              ),
-            ),
-          ),
-          if (recent.isEmpty)
-            SliverPadding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 32),
-              sliver: SliverToBoxAdapter(
-                child: _EmptyPanel(
-                  icon: Icons.route_outlined,
-                  title: '还没有本地路线',
-                  detail: '从“绘制路线”开始，保存后会出现在这里。',
-                  action: '新建路线',
-                  onTap: () => _open(context, RouteEditorPage(store: store)),
-                ),
-              ),
-            )
-          else
-            SliverPadding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 32),
-              sliver: SliverList.builder(
-                itemCount: recent.length,
-                itemBuilder: (context, index) => Padding(
-                  padding: EdgeInsets.only(
-                    bottom: index == recent.length - 1 ? 0 : 10,
-                  ),
-                  child: RouteListTile(
-                    route: recent[index],
-                    onRun: () => _open(
-                      context,
-                      SimulationPage(store: store, route: recent[index]),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-class _TopBar extends StatelessWidget {
-  const _TopBar({required this.onSettings});
-
-  final VoidCallback onSettings;
-
-  @override
-  Widget build(BuildContext context) => Row(
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
         children: [
-          Container(
-            width: 38,
-            height: 38,
-            decoration: BoxDecoration(
-              color: _ink,
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: const Icon(Icons.route, color: Colors.white, size: 21),
-          ),
-          const SizedBox(width: 10),
-          const Text(
-            'RUN / TOOLBOX',
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w800,
-              letterSpacing: 1.2,
-              color: _ink,
-            ),
-          ),
-          const Spacer(),
-          IconButton(
-            tooltip: '设置',
-            onPressed: onSettings,
-            icon: const Icon(Icons.tune, color: _muted),
-          ),
-        ],
-      );
-}
-
-class _StatusHero extends StatelessWidget {
-  const _StatusHero({required this.routeCount, required this.onTap});
-
-  final int routeCount;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(20),
-        child: Container(
-          height: 188,
-          decoration: BoxDecoration(
-            color: _ink,
-            borderRadius: BorderRadius.circular(20),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Stack(
+          Row(
             children: [
-              Positioned.fill(child: CustomPaint(painter: _HeroRoutePainter())),
-              Padding(
-                padding: const EdgeInsets.all(20),
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: colors.primary,
+                  borderRadius: BorderRadius.circular(13),
+                ),
+                child: Icon(Icons.near_me_rounded,
+                    size: 21, color: colors.onPrimary),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
-                      children: [
-                        Container(
-                          width: 8,
-                          height: 8,
-                          decoration: const BoxDecoration(
-                            color: Color(0xFFB5E48C),
-                            shape: BoxShape.circle,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        const Text(
-                          '本地工作台已就绪',
-                          style: TextStyle(
-                            color: Color(0xFFB5E48C),
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ],
+                    Text('RunToolBox', style: theme.textTheme.titleMedium),
+                    Text('路线 · 定位 · NFC',
+                        style: theme.textTheme.labelSmall
+                            ?.copyWith(color: colors.onSurfaceVariant)),
+                  ],
+                ),
+              ),
+              IconButton.filledTonal(
+                tooltip: '设置与工具',
+                onPressed: () => onNavigate(4),
+                icon: const Icon(Icons.tune_rounded),
+              ),
+            ],
+          ),
+          const SizedBox(height: 28),
+          Text('工作台', style: theme.textTheme.headlineMedium),
+          const SizedBox(height: 5),
+          Text('准备好下一条路线。',
+              style: theme.textTheme.bodyMedium
+                  ?.copyWith(color: colors.onSurfaceVariant)),
+          const SizedBox(height: 20),
+          Material(
+            color: colors.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(20),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(20),
+              onTap: () => onNavigate(2),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(18, 17, 16, 17),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 48,
+                      height: 48,
+                      decoration: BoxDecoration(
+                        color: colors.primaryContainer,
+                        borderRadius: BorderRadius.circular(15),
+                      ),
+                      child: Icon(Icons.route_rounded, color: colors.primary),
                     ),
-                    const Spacer(),
-                    Text(
-                      routeCount == 0 ? '从一条路线开始' : '$routeCount 条路线正在等你',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 22,
-                        fontWeight: FontWeight.w800,
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('路线库', style: theme.textTheme.titleMedium),
+                          const SizedBox(height: 3),
+                          AnimatedSwitcher(
+                            duration: MediaQuery.disableAnimationsOf(context)
+                                ? Duration.zero
+                                : const Duration(milliseconds: 180),
+                            child: Text('已保存 ${store.routes.length} 条路线',
+                                key: ValueKey(store.routes.length),
+                                style: theme.textTheme.bodySmall
+                                    ?.copyWith(color: colors.onSurfaceVariant)),
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(height: 5),
-                    Text(
-                      routeCount == 0 ? '绘制、保存，然后随时模拟' : '打开路线库继续工作',
-                      style: const TextStyle(color: Color(0xFFB8C7C0)),
-                    ),
+                    Icon(Icons.arrow_forward_rounded,
+                        size: 20, color: colors.onSurfaceVariant),
                   ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: () =>
+                      _open(context, RouteEditorPage(store: store)),
+                  icon: const Icon(Icons.add_rounded),
+                  label: const Text('新建路线'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: FilledButton.tonalIcon(
+                  onPressed: () => _open(context,
+                      RouteLibraryPage(store: store, simulationOnly: true)),
+                  icon: const Icon(Icons.play_arrow_rounded),
+                  label: const Text('开始模拟'),
                 ),
               ),
             ],
           ),
-        ),
-      );
-}
-
-class _HeroRoutePainter extends CustomPainter {
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = const Color(0x334F9A89)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1;
-    for (var x = -size.height; x < size.width; x += 26) {
-      canvas.drawLine(
-        Offset(x, size.height),
-        Offset(x + size.height, 0),
-        paint,
-      );
-    }
-    final route = Path()
-      ..moveTo(size.width * .55, size.height * .1)
-      ..cubicTo(
-        size.width * .45,
-        size.height * .3,
-        size.width * .78,
-        size.height * .42,
-        size.width * .58,
-        size.height * .62,
-      )
-      ..cubicTo(
-        size.width * .42,
-        size.height * .79,
-        size.width * .69,
-        size.height * .85,
-        size.width * .9,
-        size.height * .7,
-      );
-    canvas.drawPath(
-      route,
-      Paint()
-        ..color = const Color(0x668BC4B5)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2,
+          const SizedBox(height: 30),
+          _SectionTitle(
+            title: '最近路线',
+            action: recent.isEmpty ? null : '查看全部',
+            onTap: recent.isEmpty ? null : () => onNavigate(2),
+          ),
+          const SizedBox(height: 10),
+          if (recent.isEmpty)
+            const Card(
+              child: ListTile(
+                leading: Icon(Icons.route_outlined),
+                title: Text('还没有路线'),
+                subtitle: Text('新建或导入路线后会在这里显示'),
+              ),
+            )
+          else
+            ...recent.map((route) => Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: RouteListTile(
+                    route: route,
+                    onRun: () => _open(
+                        context, SimulationPage(store: store, route: route)),
+                  ),
+                )),
+          const SizedBox(height: 24),
+          Text('更多工具', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 10),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.nfc_rounded),
+                  title: const Text('NFC 工具'),
+                  subtitle: const Text('读取标签与管理配置'),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => onNavigate(3),
+                ),
+                const Divider(height: 1, indent: 56, endIndent: 16),
+                ListTile(
+                  leading: const Icon(Icons.menu_book_outlined),
+                  title: const Text('使用帮助'),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => _open(context, TipsPage(store: store)),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
-
-  @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
 class _SectionTitle extends StatelessWidget {
@@ -668,70 +525,12 @@ class _SectionTitle extends StatelessWidget {
         children: [
           Text(
             title,
-            style: const TextStyle(
-              fontSize: 17,
-              fontWeight: FontWeight.w800,
-              color: _ink,
-            ),
+            style: Theme.of(context).textTheme.titleMedium,
           ),
           const Spacer(),
           if (action != null)
             TextButton(onPressed: onTap, child: Text(action!)),
         ],
-      );
-}
-
-class _QuickAction extends StatelessWidget {
-  const _QuickAction({
-    required this.icon,
-    required this.label,
-    required this.detail,
-    required this.color,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String label;
-  final String detail;
-  final Color color;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(16),
-        child: Card(
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Container(
-                  width: 38,
-                  height: 38,
-                  decoration: BoxDecoration(
-                    color: color.withAlpha(24),
-                    borderRadius: BorderRadius.circular(11),
-                  ),
-                  child: Icon(icon, color: color, size: 21),
-                ),
-                const SizedBox(height: 13),
-                Text(
-                  label,
-                  style:
-                      const TextStyle(fontWeight: FontWeight.w800, color: _ink),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  detail,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 11, color: _muted),
-                ),
-              ],
-            ),
-          ),
-        ),
       );
 }
 
@@ -761,7 +560,7 @@ class _EmptyPanel extends StatelessWidget {
               Text(
                 title,
                 style:
-                    const TextStyle(fontWeight: FontWeight.w800, color: _ink),
+                    const TextStyle(fontWeight: FontWeight.w600, color: _ink),
               ),
               const SizedBox(height: 5),
               Text(
@@ -793,6 +592,7 @@ class MapWorkbenchPage extends StatefulWidget {
 class _MapWorkbenchPageState extends State<MapWorkbenchPage> {
   final searchController = TextEditingController();
   final points = <RoutePoint>[];
+  final mapKey = GlobalKey<_NativeBaiduMapState>();
   StreamSubscription<dynamic>? locationSubscription;
   String query = '';
   String place = '当前位置';
@@ -802,7 +602,6 @@ class _MapWorkbenchPageState extends State<MapWorkbenchPage> {
   double heading = 18;
   double? currentLatitude;
   double? currentLongitude;
-  Offset joystick = Offset.zero;
 
   @override
   void initState() {
@@ -835,40 +634,35 @@ class _MapWorkbenchPageState extends State<MapWorkbenchPage> {
 
   @override
   Widget build(BuildContext context) {
-    final suggestions = query.trim().isEmpty
-        ? const <String>['校园北门', '图书馆', '体育场', '教学楼 A 区']
-        : ['${query.trim()}附近', '${query.trim()}东门', '${query.trim()}公交站'];
     return SafeArea(
       child: ListView(
         padding: const EdgeInsets.fromLTRB(20, 18, 20, 30),
         children: [
-          Row(
+          const Row(
             children: [
-              const Expanded(
+              Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text('地图工作台',
                         style: TextStyle(
                             fontSize: 25,
-                            fontWeight: FontWeight.w800,
+                            fontWeight: FontWeight.w600,
                             color: _ink)),
                     SizedBox(height: 5),
-                    Text('搜索地点、取点并快速控制当前位置。', style: TextStyle(color: _muted)),
+                    Text('搜索地点、取点并创建路线。', style: TextStyle(color: _muted)),
                   ],
                 ),
-              ),
-              IconButton(
-                tooltip: '方向校准',
-                onPressed: () => setState(() => heading = 0),
-                icon: const Icon(Icons.explore_outlined, color: _teal),
               ),
             ],
           ),
           const SizedBox(height: 16),
           TextField(
             controller: searchController,
-            onChanged: (value) => setState(() => query = value),
+            onChanged: (value) => setState(() {
+              query = value;
+              poiResults = const [];
+            }),
             onSubmitted: (value) => _searchPoi(value.trim()),
             textInputAction: TextInputAction.search,
             decoration: InputDecoration(
@@ -900,23 +694,15 @@ class _MapWorkbenchPageState extends State<MapWorkbenchPage> {
                           subtitle: Text(item['address'] as String? ?? '',
                               style:
                                   const TextStyle(fontSize: 12, color: _muted)),
-                          onTap: () =>
-                              _selectPlace(item['name'] as String? ?? '地图地点'),
-                        ))
-                    .toList(),
-              ),
-            ),
-          ] else if (query.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Card(
-              child: Column(
-                children: suggestions
-                    .map((item) => ListTile(
-                          dense: true,
-                          leading:
-                              const Icon(Icons.place_outlined, color: _teal),
-                          title: Text(item),
-                          onTap: () => _selectPlace(item),
+                          onTap: () {
+                            final lat = (item['latitude'] as num?)?.toDouble();
+                            final lon = (item['longitude'] as num?)?.toDouble();
+                            if (lat != null && lon != null) {
+                              mapKey.currentState?.centerOn(lat, lon);
+                            }
+                            _selectPlace(item['name'] as String? ?? '地图地点');
+                            FocusScope.of(context).unfocus();
+                          },
                         ))
                     .toList(),
               ),
@@ -931,6 +717,7 @@ class _MapWorkbenchPageState extends State<MapWorkbenchPage> {
                 children: [
                   Positioned.fill(
                     child: _NativeBaiduMap(
+                      key: mapKey,
                       points: points,
                       currentLatitude: currentLatitude,
                       currentLongitude: currentLongitude,
@@ -940,6 +727,7 @@ class _MapWorkbenchPageState extends State<MapWorkbenchPage> {
                   Positioned(
                     top: 12,
                     left: 12,
+                    right: 12,
                     child: DecoratedBox(
                       decoration: BoxDecoration(
                           color: Colors.white.withAlpha(230),
@@ -948,20 +736,13 @@ class _MapWorkbenchPageState extends State<MapWorkbenchPage> {
                         padding: const EdgeInsets.symmetric(
                             horizontal: 10, vertical: 7),
                         child: Text('$place · $locationSummary',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w700,
                                 color: _ink)),
                       ),
-                    ),
-                  ),
-                  Positioned(
-                    right: 12,
-                    bottom: 12,
-                    child: _Joystick(
-                      value: joystick,
-                      onChanged: (value) => setState(() => joystick = value),
-                      onEnd: () => setState(() => joystick = Offset.zero),
                     ),
                   ),
                 ],
@@ -983,28 +764,29 @@ class _MapWorkbenchPageState extends State<MapWorkbenchPage> {
                       label: '取点',
                       value: '${points.length} 个')),
               const SizedBox(width: 10),
-              const Expanded(
+              Expanded(
                   child: _MapInfo(
-                      icon: Icons.gps_fixed, label: '定位', value: '模拟')),
+                      icon: Icons.gps_fixed,
+                      label: '定位',
+                      value: currentLatitude == null ? '未定位' : '已定位')),
             ],
           ),
           const SizedBox(height: 18),
-          Row(
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
             children: [
-              Expanded(
-                child: FilledButton.icon(
-                  onPressed: () => _open(
-                    context,
-                    RouteEditorPage(
-                      store: widget.store,
-                      initialPoints: List<RoutePoint>.of(points),
-                    ),
+              FilledButton.icon(
+                onPressed: () => _open(
+                  context,
+                  RouteEditorPage(
+                    store: widget.store,
+                    initialPoints: List<RoutePoint>.of(points),
                   ),
-                  icon: const Icon(Icons.add_road),
-                  label: const Text('用地图点绘制路线'),
                 ),
+                icon: const Icon(Icons.add_road),
+                label: const Text('用地图点绘制路线'),
               ),
-              const SizedBox(width: 10),
               OutlinedButton.icon(
                 onPressed: points.isEmpty ? null : _savePointHistory,
                 icon: const Icon(Icons.bookmark_add_outlined),
@@ -1072,7 +854,7 @@ class _MapWorkbenchPageState extends State<MapWorkbenchPage> {
         'searchPoi',
         {'query': value, 'city': currentCity},
       );
-      if (!mounted) return;
+      if (!mounted || searchController.text.trim() != value) return;
       setState(() => poiResults = (result ?? const [])
           .whereType<Map<dynamic, dynamic>>()
           .map((item) => Map<String, dynamic>.from(item))
@@ -1118,7 +900,7 @@ class _MapWorkbenchPageState extends State<MapWorkbenchPage> {
       if (mounted && result != true) _toast(context, '请先授予悬浮窗权限');
       if (mounted && result == true) _toast(context, '悬浮摇杆已启动，可在其他应用上方使用');
     } on PlatformException catch (error) {
-      if (mounted) _toast(context, error.message ?? '悬浮摇杆启动失败');
+      if (mounted) _toast(context, _platformErrorMessage(error, '悬浮摇杆启动失败'));
     }
   }
 }
@@ -1139,7 +921,7 @@ class _MapInfo extends StatelessWidget {
             const SizedBox(height: 5),
             Text(value,
                 style:
-                    const TextStyle(fontWeight: FontWeight.w800, color: _ink)),
+                    const TextStyle(fontWeight: FontWeight.w600, color: _ink)),
             const SizedBox(height: 2),
             Text(label, style: const TextStyle(fontSize: 11, color: _muted))
           ]),
@@ -1149,6 +931,7 @@ class _MapInfo extends StatelessWidget {
 
 class _NativeBaiduMap extends StatefulWidget {
   const _NativeBaiduMap({
+    super.key,
     required this.onPoint,
     this.points = const [],
     this.currentLatitude,
@@ -1177,6 +960,13 @@ class _NativeBaiduMapState extends State<_NativeBaiduMap> {
       _sendCurrentLocation();
     }
     if (oldWidget.satellite != widget.satellite) _sendMapType();
+  }
+
+  void centerOn(double latitude, double longitude) {
+    channel?.invokeMethod<void>('centerOnLocation', {
+      'latitude': latitude,
+      'longitude': longitude,
+    });
   }
 
   void _sendRoutePoints() {
@@ -1226,11 +1016,10 @@ class _NativeBaiduMapState extends State<_NativeBaiduMap> {
                     .invokeMethod<Map<dynamic, dynamic>>('reverseGeocode',
                         {'latitude': latitude, 'longitude': longitude});
                 if (result != null && mounted) {
-                  final address = result['address'] as String? ?? '地图位置';
+                  final address = (result['address'] as String?)?.trim();
                   widget.onPoint(latitude, longitude);
-                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                      content: Text(address),
-                      behavior: SnackBarBehavior.floating));
+                  _toast(context,
+                      address == null || address.isEmpty ? '地图位置' : address);
                 }
               } on PlatformException {
                 if (mounted)
@@ -1255,42 +1044,6 @@ class _NativeBaiduMapState extends State<_NativeBaiduMap> {
       );
 }
 
-class _Joystick extends StatelessWidget {
-  const _Joystick(
-      {required this.value, required this.onChanged, required this.onEnd});
-  final Offset value;
-  final ValueChanged<Offset> onChanged;
-  final VoidCallback onEnd;
-
-  @override
-  Widget build(BuildContext context) => GestureDetector(
-        onPanUpdate: (details) {
-          final raw = Offset((details.localPosition.dx - 40) / 32,
-              (details.localPosition.dy - 40) / 32);
-          onChanged(Offset(raw.dx.clamp(-1.0, 1.0), raw.dy.clamp(-1.0, 1.0)));
-        },
-        onPanEnd: (_) => onEnd(),
-        child: Container(
-          width: 80,
-          height: 80,
-          decoration: BoxDecoration(
-              color: Colors.white.withAlpha(220),
-              shape: BoxShape.circle,
-              border: Border.all(color: _line)),
-          child: Center(
-              child: Transform.translate(
-                  offset: value * 18,
-                  child: Container(
-                      width: 30,
-                      height: 30,
-                      decoration: const BoxDecoration(
-                          color: _teal, shape: BoxShape.circle),
-                      child: const Icon(Icons.open_with,
-                          size: 16, color: Colors.white)))),
-        ),
-      );
-}
-
 class RouteLibraryPage extends StatefulWidget {
   const RouteLibraryPage({
     required this.store,
@@ -1306,110 +1059,89 @@ class RouteLibraryPage extends StatefulWidget {
 }
 
 class _RouteLibraryPageState extends State<RouteLibraryPage> {
-  var shared = false;
   var query = '';
-  var loadingShared = false;
-  List<SharedRouteSummary> remoteRoutes = const [];
-  final Set<String> busy = <String>{};
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => AnimatedBuilder(
+        animation: widget.store,
+        builder: (context, _) => _buildPage(context),
+      );
+
+  Widget _buildPage(BuildContext context) {
     final localRoutes = widget.store.routes
         .where(
             (route) => route.name.toLowerCase().contains(query.toLowerCase()))
         .toList();
-    final sharedRoutes = remoteRoutes
-        .where(
-            (route) => route.name.toLowerCase().contains(query.toLowerCase()))
-        .toList();
-    return SafeArea(
-      child: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
-            child: Row(
-              children: [
-                const Expanded(
-                  child: Text(
-                    '路线库',
-                    style: TextStyle(
-                      fontSize: 25,
-                      fontWeight: FontWeight.w800,
-                      color: _ink,
-                    ),
+    return Scaffold(
+      body: SafeArea(
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
+              child: Row(
+                children: [
+                  if (widget.simulationOnly)
+                    BackButton(onPressed: () => Navigator.of(context).pop()),
+                  Expanded(
+                    child: Text('路线库',
+                        style: Theme.of(context).textTheme.headlineSmall),
                   ),
-                ),
-                IconButton(
-                  tooltip: '导入路线',
-                  onPressed: () => _importRoutes(context),
-                  icon: const Icon(Icons.file_upload_outlined),
-                ),
-                IconButton(
-                  tooltip: '导出路线',
-                  onPressed: () => _exportRoutes(context),
-                  icon: const Icon(Icons.file_download_outlined),
-                ),
-                FilledButton.icon(
-                  onPressed: () =>
-                      _open(context, RouteEditorPage(store: widget.store)),
-                  icon: const Icon(Icons.add, size: 18),
-                  label: const Text('新建'),
-                ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20),
-            child: TextField(
-              onChanged: (value) => setState(() => query = value),
-              decoration: const InputDecoration(
-                hintText: '搜索路线名称',
-                prefixIcon: Icon(Icons.search),
+                  IconButton(
+                    tooltip: '导入路线',
+                    onPressed: () => _importRoutes(context),
+                    icon: const Icon(Icons.file_upload_outlined),
+                  ),
+                  IconButton(
+                    tooltip: '导出路线',
+                    onPressed: () => _exportRoutes(context),
+                    icon: const Icon(Icons.file_download_outlined),
+                  ),
+                ],
               ),
             ),
-          ),
-          const SizedBox(height: 12),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20),
-            child: SegmentedButton<bool>(
-              segments: const [
-                ButtonSegment(
-                  value: false,
-                  label: Text('本地路线'),
-                  icon: Icon(Icons.folder_outlined, size: 18),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: FilledButton.icon(
+                  onPressed: () =>
+                      _open(context, RouteEditorPage(store: widget.store)),
+                  icon: const Icon(Icons.add),
+                  label: const Text('新建路线'),
                 ),
-                ButtonSegment(
-                  value: true,
-                  label: Text('共享路线'),
-                  icon: Icon(Icons.public, size: 18),
-                ),
-              ],
-              selected: {shared},
-              onSelectionChanged: (selection) => setState(() {
-                shared = selection.first;
-                if (shared) _loadRemoteRoutes();
-              }),
+              ),
             ),
-          ),
-          const SizedBox(height: 12),
-          Expanded(
-            child: shared
-                ? _buildSharedList(context, sharedRoutes)
-                : _buildLocalList(context, localRoutes),
-          ),
-        ],
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: TextField(
+                onChanged: (value) => setState(() => query = value),
+                decoration: const InputDecoration(
+                  hintText: '搜索路线名称',
+                  prefixIcon: Icon(Icons.search),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Expanded(
+              child: _buildLocalList(context, localRoutes),
+            ),
+          ],
+        ),
       ),
     );
   }
 
   Widget _buildLocalList(BuildContext context, List<RouteDefinition> routes) {
+    if (routes.isEmpty && query.trim().isNotEmpty) {
+      return const Center(child: Text('没有找到匹配的路线'));
+    }
     if (routes.isEmpty) {
       return Padding(
         padding: const EdgeInsets.fromLTRB(20, 10, 20, 24),
         child: _EmptyPanel(
           icon: Icons.route_outlined,
           title: '暂无本地路线',
-          detail: '点击右上角新建路线，或导入已有 JSON。',
+          detail: '新建路线，或导入已有 JSON。',
           action: '绘制路线',
           onTap: () => _open(context, RouteEditorPage(store: widget.store)),
         ),
@@ -1434,107 +1166,6 @@ class _RouteLibraryPageState extends State<RouteLibraryPage> {
     );
   }
 
-  Widget _buildSharedList(
-    BuildContext context,
-    List<SharedRouteSummary> routes,
-  ) {
-    if (loadingShared) {
-      return const Center(child: CircularProgressIndicator());
-    }
-    if (routes.isEmpty) {
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(20, 10, 20, 24),
-        child: _EmptyPanel(
-          icon: Icons.public_off,
-          title: '暂无共享路线',
-          detail: widget.store.shareBaseUrl.isEmpty
-              ? '请先在「共享中心」填写服务器地址，再刷新共享路线。'
-              : '下拉或点击下方按钮重新拉取服务器上的共享路线。',
-          action: '刷新共享路线',
-          onTap: _loadRemoteRoutes,
-        ),
-      );
-    }
-    return RefreshIndicator(
-      onRefresh: _loadRemoteRoutes,
-      child: ListView.separated(
-        padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
-        itemCount: routes.length,
-        separatorBuilder: (_, __) => const SizedBox(height: 10),
-        itemBuilder: (context, index) {
-          final item = routes[index];
-          final isBusy = busy.contains(item.id);
-          return Card(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
-              child: Row(
-                children: [
-                  Container(
-                    width: 42,
-                    height: 42,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFE4F0EB),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Icon(
-                      item.privacyMode ? Icons.lock_outline : Icons.public,
-                      color: _teal,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          item.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w800,
-                            color: _ink,
-                          ),
-                        ),
-                        const SizedBox(height: 5),
-                        Text(
-                          '${item.pointCount} 个点  ·  ${item.privacyMode ? '隐私路线（只能直接模拟）' : '可下载'}',
-                          style: const TextStyle(fontSize: 12, color: _muted),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (isBusy)
-                    const SizedBox(
-                      width: 24,
-                      height: 24,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  else if (item.privacyMode)
-                    TextButton(
-                      onPressed: () => _openShared(item, runOnly: true),
-                      child: const Text('直接模拟'),
-                    )
-                  else ...[
-                    IconButton(
-                      tooltip: '下载保存',
-                      onPressed: () => _openShared(item),
-                      icon: const Icon(Icons.download_outlined),
-                    ),
-                    IconButton(
-                      tooltip: '下载并模拟',
-                      onPressed: () => _openShared(item, runAfter: true),
-                      icon: const Icon(Icons.play_arrow_rounded, color: _coral),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-
   Future<void> _runLocal(RouteDefinition route) async {
     await widget.store.setLastRoute(route.id);
     if (!mounted) return;
@@ -1552,7 +1183,8 @@ class _RouteLibraryPageState extends State<RouteLibraryPage> {
     } on FormatException {
       if (context.mounted) _toast(context, '路线文件格式无法识别');
     } on PlatformException catch (error) {
-      if (context.mounted) _toast(context, error.message ?? '无法打开路线文件');
+      if (context.mounted)
+        _toast(context, _platformErrorMessage(error, '无法打开路线文件'));
     }
   }
 
@@ -1568,70 +1200,8 @@ class _RouteLibraryPageState extends State<RouteLibraryPage> {
       );
       if (context.mounted) _toast(context, '路线文件已导出');
     } on PlatformException catch (error) {
-      if (context.mounted) _toast(context, error.message ?? '无法导出路线文件');
-    }
-  }
-
-  Future<void> _loadRemoteRoutes() async {
-    if (widget.store.shareBaseUrl.isEmpty) {
-      if (mounted) {
-        _toast(context, '请先在「共享中心」填写服务器地址');
-      }
-      return;
-    }
-    setState(() => loadingShared = true);
-    try {
-      final values = await ShareApi(
-        widget.store.shareBaseUrl,
-        token: widget.store.authToken,
-      ).sharedRouteSummaries();
-      if (mounted) setState(() => remoteRoutes = values);
-      if (mounted && values.isEmpty) _toast(context, '服务器上还没有共享路线');
-    } catch (error) {
-      if (mounted) _toast(context, '共享路线加载失败：$error');
-    } finally {
-      if (mounted) setState(() => loadingShared = false);
-    }
-  }
-
-  Future<void> _openShared(
-    SharedRouteSummary summary, {
-    bool runOnly = false,
-    bool runAfter = false,
-  }) async {
-    if (widget.store.shareBaseUrl.isEmpty) {
-      _toast(context, '请先在「共享中心」填写服务器地址');
-      return;
-    }
-    setState(() => busy.add(summary.id));
-    try {
-      final remote = await ShareApi(
-        widget.store.shareBaseUrl,
-        token: widget.store.authToken,
-      ).sharedRoute(summary);
-      if (!mounted) return;
-      if (!remote.hasEnoughPoints) {
-        _toast(context, '这条共享路线没有可用的路线点');
-        return;
-      }
-      if (runOnly || remote.privacyMode || runAfter) {
-        if (remote.privacyMode) {
-          _toast(context, '隐私共享路线不会保存到本地，直接进入模拟');
-        }
-        _open(
-          context,
-          SimulationPage(store: widget.store, route: remote),
-        );
-        return;
-      }
-      final saved = await widget.store.addDownloadedRoute(remote);
-      if (mounted) {
-        _toast(context, '已下载「${saved.name}」到本地路线库');
-      }
-    } catch (error) {
-      if (mounted) _toast(context, '下载失败：$error');
-    } finally {
-      if (mounted) setState(() => busy.remove(summary.id));
+      if (context.mounted)
+        _toast(context, _platformErrorMessage(error, '无法导出路线文件'));
     }
   }
 
@@ -1729,7 +1299,7 @@ class _RouteEditorPageState extends State<RouteEditorPage> {
     final title = widget.route == null ? '绘制路线' : '编辑路线';
     return Scaffold(
       appBar: AppBar(
-        title: Text(title, style: const TextStyle(fontWeight: FontWeight.w800)),
+        title: Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
         actions: [
           IconButton(
             tooltip: '撤销',
@@ -1778,55 +1348,17 @@ class _RouteEditorPageState extends State<RouteEditorPage> {
               ),
             ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-              child: SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('隐私路线'),
-                subtitle: const Text('模拟时隐藏地图内容，但仍保留定位进度',
-                    style: TextStyle(fontSize: 12, color: _muted)),
-                value: privacyMode,
-                onChanged: (value) => setState(() => privacyMode = value),
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                leading: const Icon(Icons.tune_rounded),
+                title: const Text('路线选项'),
+                subtitle:
+                    Text(recording ? '正在录制 · ${points.length} 个点' : '隐私与路线录制'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: _showRouteOptions,
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-              child: SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('录制移动路线'),
-                subtitle: Text(
-                  recording
-                      ? '录制中，已记录 ${points.length} 个点'
-                      : '按 $recordIntervalSeconds 秒间隔记录当前位置',
-                  style: const TextStyle(fontSize: 12, color: _muted),
-                ),
-                value: recordMode,
-                onChanged: recording
-                    ? null
-                    : (value) => setState(() => recordMode = value),
-              ),
-            ),
-            if (recordMode)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: FilledButton.icon(
-                        onPressed: _toggleRecording,
-                        icon: Icon(
-                            recording ? Icons.stop : Icons.fiber_manual_record),
-                        label: Text(recording ? '停止录制' : '开始录制'),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    IconButton(
-                      tooltip: '录制间隔',
-                      onPressed: recording ? null : _editRecordInterval,
-                      icon: const Icon(Icons.timer_outlined),
-                    ),
-                  ],
-                ),
-              ),
             Expanded(
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -1846,45 +1378,48 @@ class _RouteEditorPageState extends State<RouteEditorPage> {
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
               child: Column(
                 children: [
-                  Row(
-                    children: [
-                      _ToolButton(
-                        icon: Icons.undo,
-                        label: '撤销',
-                        onTap: undoStack.isEmpty ? null : _undo,
-                      ),
-                      _ToolButton(
-                        icon: Icons.redo,
-                        label: '重做',
-                        onTap: redoStack.isEmpty ? null : _redo,
-                      ),
-                      _ToolButton(
-                        icon: Icons.loop,
-                        label: closed ? '已闭合' : '闭合',
-                        onTap: points.length < 3 ? null : _toggleClosed,
-                      ),
-                      _ToolButton(
-                        icon: Icons.add_circle_outline,
-                        label: '加点',
-                        onTap: points.length < 2 ? null : () => _addPoints(5),
-                      ),
-                      _ToolButton(
-                        icon: Icons.remove_circle_outline,
-                        label: '减点',
-                        onTap:
-                            points.length < 3 ? null : () => _removePoints(3),
-                      ),
-                      _ToolButton(
-                        icon: Icons.delete_outline,
-                        label: '删点',
-                        onTap: selectedIndex == null ? null : _deleteSelected,
-                      ),
-                      _ToolButton(
-                        icon: Icons.roundabout_right,
-                        label: '防直角',
-                        onTap: points.length < 3 ? null : _smooth,
-                      ),
-                    ],
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        _ToolButton(
+                          icon: Icons.undo,
+                          label: '撤销',
+                          onTap: undoStack.isEmpty ? null : _undo,
+                        ),
+                        _ToolButton(
+                          icon: Icons.redo,
+                          label: '重做',
+                          onTap: redoStack.isEmpty ? null : _redo,
+                        ),
+                        _ToolButton(
+                          icon: Icons.loop,
+                          label: closed ? '已闭合' : '闭合',
+                          onTap: points.length < 3 ? null : _toggleClosed,
+                        ),
+                        _ToolButton(
+                          icon: Icons.add_circle_outline,
+                          label: '加点',
+                          onTap: points.length < 2 ? null : () => _addPoints(5),
+                        ),
+                        _ToolButton(
+                          icon: Icons.remove_circle_outline,
+                          label: '减点',
+                          onTap:
+                              points.length < 3 ? null : () => _removePoints(3),
+                        ),
+                        _ToolButton(
+                          icon: Icons.delete_outline,
+                          label: '删点',
+                          onTap: selectedIndex == null ? null : _deleteSelected,
+                        ),
+                        _ToolButton(
+                          icon: Icons.roundabout_right,
+                          label: '防直角',
+                          onTap: points.length < 3 ? null : _smooth,
+                        ),
+                      ],
+                    ),
                   ),
                   const SizedBox(height: 10),
                   Row(
@@ -1917,6 +1452,75 @@ class _RouteEditorPageState extends State<RouteEditorPage> {
     );
   }
 
+  Future<void> _showRouteOptions() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (sheetContext, refreshSheet) => SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text('路线选项', style: Theme.of(context).textTheme.titleLarge),
+                const SizedBox(height: 12),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('隐私路线'),
+                  subtitle: const Text('为路线添加隐私标记'),
+                  value: privacyMode,
+                  onChanged: (value) {
+                    setState(() => privacyMode = value);
+                    refreshSheet(() {});
+                  },
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('录制移动路线'),
+                  subtitle: Text(recording
+                      ? '录制中，已记录 ${points.length} 个点'
+                      : '按 $recordIntervalSeconds 秒间隔记录当前位置'),
+                  value: recordMode,
+                  onChanged: recording
+                      ? null
+                      : (value) {
+                          setState(() => recordMode = value);
+                          refreshSheet(() {});
+                        },
+                ),
+                if (recordMode) ...[
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    onPressed: () {
+                      Navigator.pop(sheetContext);
+                      _toggleRecording();
+                    },
+                    icon: Icon(
+                        recording ? Icons.stop : Icons.fiber_manual_record),
+                    label: Text(recording ? '停止录制' : '开始录制'),
+                  ),
+                  TextButton.icon(
+                    onPressed: recording
+                        ? null
+                        : () async {
+                            await _editRecordInterval();
+                            if (sheetContext.mounted) refreshSheet(() {});
+                          },
+                    icon: const Icon(Icons.timer_outlined),
+                    label: const Text('设置录制间隔'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _toggleRecording() async {
     if (recording) {
       recordTimer?.cancel();
@@ -1929,9 +1533,22 @@ class _RouteEditorPageState extends State<RouteEditorPage> {
       return;
     }
     if (!recordMode) return;
-    await const MethodChannel('schoolrun/platform')
-        .invokeMethod<void>('startLocation');
-    if (mounted) setState(() => recording = true);
+    try {
+      final started = await const MethodChannel('schoolrun/platform')
+          .invokeMethod<bool>('startLocation');
+      if (started != true) {
+        if (mounted) _toast(context, '定位服务不可用');
+        return;
+      }
+    } on PlatformException catch (error) {
+      if (mounted) _toast(context, _platformErrorMessage(error, '定位启动失败'));
+      return;
+    } on MissingPluginException {
+      if (mounted) _toast(context, '定位服务不可用');
+      return;
+    }
+    if (!mounted) return;
+    setState(() => recording = true);
     _recordLatestLocation();
     recordTimer = Timer.periodic(
       Duration(seconds: recordIntervalSeconds),
@@ -2144,7 +1761,8 @@ class _ToolButton extends StatelessWidget {
   final VoidCallback? onTap;
 
   @override
-  Widget build(BuildContext context) => Expanded(
+  Widget build(BuildContext context) => SizedBox(
+        width: 62,
         child: IconButton(
           onPressed: onTap,
           tooltip: label,
@@ -2196,10 +1814,10 @@ class _MapOverlayPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     canvas.drawRect(
       Offset.zero & size,
-      Paint()..color = const Color(0xFFE9F0EB),
+      Paint()..color = const Color(0xFFEEF2F9),
     );
     final grid = Paint()
-      ..color = const Color(0xFFDBE5DE)
+      ..color = const Color(0xFFDCE5F1)
       ..strokeWidth = 1;
     for (var x = 0.0; x < size.width; x += 36)
       canvas.drawLine(Offset(x, 0), Offset(x, size.height), grid);
@@ -2293,6 +1911,7 @@ class _SimulationPageState extends State<SimulationPage> {
   StreamSubscription<String>? overlayControlSubscription;
   SimulationFrame? frame;
   bool running = false;
+  bool starting = false;
   bool paused = false;
   bool completed = false;
   String sensorSummary = '传感器未连接';
@@ -2357,7 +1976,7 @@ class _SimulationPageState extends State<SimulationPage> {
       appBar: AppBar(
         title: const Text(
           '路线模拟',
-          style: TextStyle(fontWeight: FontWeight.w800),
+          style: TextStyle(fontWeight: FontWeight.w600),
         ),
         actions: [
           IconButton(
@@ -2367,6 +1986,39 @@ class _SimulationPageState extends State<SimulationPage> {
           ),
         ],
       ),
+      bottomNavigationBar: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+          child: Row(children: [
+            Expanded(
+              child: FilledButton.icon(
+                onPressed: !starting && widget.route.hasEnoughPoints
+                    ? (running || paused ? _togglePause : _start)
+                    : null,
+                icon: Icon(running || paused
+                    ? (paused ? Icons.play_arrow_rounded : Icons.pause_rounded)
+                    : Icons.play_arrow_rounded),
+                label: Text(starting
+                    ? '正在启动'
+                    : running || paused
+                        ? (paused ? '继续模拟' : '暂停模拟')
+                        : completed
+                            ? '重新开始'
+                            : '开始模拟'),
+              ),
+            ),
+            if (running || paused || completed) ...[
+              const SizedBox(width: 10),
+              OutlinedButton.icon(
+                onPressed: starting ? null : _end,
+                icon: const Icon(Icons.stop_circle_outlined),
+                label: const Text('结束'),
+              ),
+            ],
+          ]),
+        ),
+      ),
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
@@ -2375,7 +2027,7 @@ class _SimulationPageState extends State<SimulationPage> {
               widget.route.name,
               style: const TextStyle(
                 fontSize: 22,
-                fontWeight: FontWeight.w800,
+                fontWeight: FontWeight.w600,
                 color: _ink,
               ),
             ),
@@ -2410,7 +2062,7 @@ class _SimulationPageState extends State<SimulationPage> {
                         const Text(
                           '运行进度',
                           style: TextStyle(
-                            fontWeight: FontWeight.w800,
+                            fontWeight: FontWeight.w600,
                             color: _ink,
                           ),
                         ),
@@ -2421,7 +2073,7 @@ class _SimulationPageState extends State<SimulationPage> {
                               : '${((frame!.progress * 100).clamp(0, 100)).toStringAsFixed(0)}%',
                           style: const TextStyle(
                             color: _teal,
-                            fontWeight: FontWeight.w800,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                       ],
@@ -2432,7 +2084,7 @@ class _SimulationPageState extends State<SimulationPage> {
                       minHeight: 8,
                       borderRadius: BorderRadius.circular(4),
                       color: _teal,
-                      backgroundColor: const Color(0xFFE4ECE7),
+                      backgroundColor: const Color(0xFFE4EAF4),
                     ),
                     const SizedBox(height: 10),
                     Row(
@@ -2476,49 +2128,12 @@ class _SimulationPageState extends State<SimulationPage> {
             ),
             const SizedBox(height: 14),
             _SimulationSettings(config: config, onChanged: _updateConfig),
-            const SizedBox(height: 16),
-            SizedBox(
-              height: 52,
-              child: Row(
-                children: [
-                  Expanded(
-                    child: FilledButton.icon(
-                      onPressed: widget.route.hasEnoughPoints
-                          ? (running || paused ? _togglePause : _start)
-                          : null,
-                      icon: Icon(
-                        running || paused
-                            ? (paused ? Icons.play_arrow : Icons.pause)
-                            : Icons.play_arrow_rounded,
-                      ),
-                      label: Text(
-                        running || paused
-                            ? (paused ? '继续模拟' : '暂停模拟')
-                            : completed
-                                ? '重新开始'
-                                : '开始模拟',
-                      ),
-                    ),
-                  ),
-                  if (running || paused || completed) ...[
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: _end,
-                        icon: const Icon(Icons.stop_circle_outlined),
-                        label: const Text('结束'),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
             if (widget.route.privacyMode) ...[
               const SizedBox(height: 12),
               Text(
                 widget.route.downloadedFromShared
                     ? '隐私路线：地图内容已隐藏，但路线仍会正常模拟。'
-                    : '隐私路线：上传共享时会隐藏地图内容，本地模拟正常显示。',
+                    : '隐私路线：本地模拟正常显示。',
                 style: const TextStyle(color: _muted, fontSize: 12),
               ),
             ],
@@ -2535,8 +2150,18 @@ class _SimulationPageState extends State<SimulationPage> {
   }
 
   Future<void> _start() async {
-    if (!widget.route.hasEnoughPoints) return;
+    if (starting || !widget.route.hasEnoughPoints) return;
+    setState(() => starting = true);
+    try {
+      await _performStart();
+    } finally {
+      if (mounted) setState(() => starting = false);
+    }
+  }
+
+  Future<void> _performStart() async {
     final state = await _mockLocationState();
+    if (!mounted) return;
     if (state != null && state['allowed'] != true) {
       final proceed = await _showMockLocationGuide(
         developerOptions: state['developerOptions'] == true,
@@ -2560,12 +2185,18 @@ class _SimulationPageState extends State<SimulationPage> {
     });
     widget.store.setSimulationRunning(true);
     await widget.store.setLastRoute(widget.route.id);
+    if (!mounted) return;
     await widget.store.setCompletionPending(false);
+    if (!mounted) return;
     // 不保持屏幕常亮：原生服务侧有 WakeLock 负责持续注入，常亮会白白耗电。
     _invoke('keepScreenOn', {'enabled': false});
 
     final first = widget.route.points.first;
     final started = await _invoke('startMockLocation');
+    if (!mounted) {
+      if (started == true) await _invoke('stopMockLocation');
+      return;
+    }
     if (started != true) {
       await _rollbackStart();
       return;
@@ -2583,6 +2214,10 @@ class _SimulationPageState extends State<SimulationPage> {
       'networkSimulation': config.networkSimulation,
       'intervalMillis': config.updateIntervalMs,
     });
+    if (!mounted) {
+      await _invoke('stopMockLocation');
+      return;
+    }
     if (pushed != true) {
       await _rollbackStart();
       return;
@@ -2591,7 +2226,8 @@ class _SimulationPageState extends State<SimulationPage> {
     final dispatchNfc = widget.store.nfcDispatchArmed &&
         widget.store.nfcUrl.isNotEmpty &&
         widget.store.nfcPackage.isNotEmpty;
-    if (dispatchNfc) widget.store.armNfcDispatch(false);
+    final nfcUrl = widget.store.nfcUrl;
+    final nfcPackage = widget.store.nfcPackage;
     final routeStarted = await _invoke('startRouteSimulation', {
       'title': widget.route.name,
       'latitude': first.latitude,
@@ -2599,8 +2235,8 @@ class _SimulationPageState extends State<SimulationPage> {
       'floatingWindow': config.floatingWindow,
       'floatingWindowScale': config.floatingWindowScale,
       'floatingWindowButtonSize': config.floatingWindowButtonSize,
-      if (dispatchNfc) 'nfcUrl': widget.store.nfcUrl,
-      if (dispatchNfc) 'nfcPackage': widget.store.nfcPackage,
+      if (dispatchNfc) 'nfcUrl': nfcUrl,
+      if (dispatchNfc) 'nfcPackage': nfcPackage,
       'routePoints': widget.route.points
           .map((point) => {
                 'latitude': point.latitude,
@@ -2608,6 +2244,17 @@ class _SimulationPageState extends State<SimulationPage> {
               })
           .toList(),
     });
+    if (!mounted) {
+      await _invoke('stopRouteSimulation');
+      await _invoke('stopMockLocation');
+      return;
+    }
+    if (routeStarted == true &&
+        dispatchNfc &&
+        widget.store.nfcUrl == nfcUrl &&
+        widget.store.nfcPackage == nfcPackage) {
+      widget.store.armNfcDispatch(false);
+    }
     if (mounted) {
       _toast(
         context,
@@ -2835,7 +2482,7 @@ class _SimulationPageState extends State<SimulationPage> {
       }
       return null;
     } on PlatformException catch (error) {
-      if (mounted) _toast(context, error.message ?? '系统桥接不可用');
+      if (mounted) _toast(context, _platformErrorMessage(error, '系统桥接不可用'));
       return null;
     }
   }
@@ -2868,7 +2515,7 @@ class _SimulationSettings extends StatelessWidget {
                 children: [
                   const Text(
                     '运行参数',
-                    style: TextStyle(fontWeight: FontWeight.w800, color: _ink),
+                    style: TextStyle(fontWeight: FontWeight.w600, color: _ink),
                   ),
                   const Spacer(),
                   DropdownButton<SimulationMode>(
@@ -3178,7 +2825,7 @@ class _NumberField extends StatelessWidget {
                     ? value.toInt().toString()
                     : value.toStringAsFixed(1),
                 style:
-                    const TextStyle(fontWeight: FontWeight.w800, color: _ink),
+                    const TextStyle(fontWeight: FontWeight.w600, color: _ink),
               ),
             ],
           ),
@@ -3208,7 +2855,7 @@ class _SimulationPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     canvas.drawRect(
       Offset.zero & size,
-      Paint()..color = mask ? Colors.white : const Color(0xFFE9F0EB),
+      Paint()..color = mask ? Colors.white : const Color(0xFFEEF2F9),
     );
     final painter = _MapOverlayPainter(
       points: points,
@@ -3249,6 +2896,7 @@ class _NfcPageState extends State<NfcPage> {
   StreamSubscription<dynamic>? nfcSubscription;
   var reading = false;
   var readerActive = false;
+  int _readerRequest = 0;
   String hardwareStatus = '检查 NFC 状态中';
   String lastTagText = '';
   String source = 'manual';
@@ -3285,8 +2933,8 @@ class _NfcPageState extends State<NfcPage> {
     final text = event['text'] as String? ?? '';
     if (url.isEmpty && packageName.isEmpty && text.isEmpty) return;
     setState(() {
-      if (url.isNotEmpty) urlController.text = url;
-      if (packageName.isNotEmpty) packageController.text = packageName;
+      urlController.text = url;
+      packageController.text = packageName;
       source = 'nfc';
       lastTagText = text;
     });
@@ -3297,256 +2945,181 @@ class _NfcPageState extends State<NfcPage> {
     );
   }
 
-  Future<void> _startReader() async {
+  Future<void> _startReader() => _setReaderEnabled(true);
+
+  Future<void> _setReaderEnabled(bool enabled) async {
+    final request = ++_readerRequest;
     try {
-      final ok = await const MethodChannel('schoolrun/platform')
-          .invokeMethod<bool>('startNfcReader');
-      if (mounted) setState(() => readerActive = ok == true);
+      final ok =
+          await const MethodChannel('schoolrun/platform').invokeMethod<bool>(
+        enabled ? 'startNfcReader' : 'stopNfcReader',
+      );
+      if (mounted && request == _readerRequest) {
+        setState(() => readerActive = enabled && ok == true);
+      }
     } on PlatformException {
-      // 部分机型在未开启 NFC 时会抛异常，状态卡片会显示原因。
+      if (mounted && request == _readerRequest) {
+        setState(() => readerActive = false);
+      }
+    } on MissingPluginException {
+      if (mounted && request == _readerRequest) {
+        setState(() => readerActive = false);
+      }
     }
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => AnimatedBuilder(
+        animation: widget.store,
+        builder: (context, _) => _buildPage(context),
+      );
+
+  Widget _buildPage(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     return SafeArea(
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(20, 18, 20, 30),
+        padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
         children: [
-          const Text(
-            'NFC 工具',
-            style: TextStyle(
-              fontSize: 25,
-              fontWeight: FontWeight.w800,
-              color: _ink,
-            ),
-          ),
+          Text('NFC 工具', style: theme.textTheme.headlineMedium),
           const SizedBox(height: 6),
-          const Text(
-            '读取公开标签，或手动填写跳转地址和目标包名。',
-            style: TextStyle(color: _muted),
-          ),
-          const SizedBox(height: 10),
+          Text('读取标签，或手动填写配置。',
+              style: theme.textTheme.bodyMedium
+                  ?.copyWith(color: colors.onSurfaceVariant)),
+          const SizedBox(height: 20),
           Card(
+            color: colors.surfaceContainerLow,
             child: ListTile(
-              dense: true,
               leading: Icon(
-                hardwareStatus == 'NFC 已就绪' ? Icons.check_circle : Icons.info,
-                color: hardwareStatus == 'NFC 已就绪' ? _teal : _coral,
-              ),
+                  readerActive ? Icons.contactless_rounded : Icons.nfc_rounded),
               title: Text(hardwareStatus),
-              subtitle: Text(
-                readerActive
-                    ? '页面已开启贴卡读取，把标签靠近手机即可自动填充'
-                    : '模拟 NFC 需要设备支持 NFC 并开启系统 NFC 开关',
-                style: const TextStyle(fontSize: 12),
-              ),
+              subtitle: Text(readerActive ? '等待标签靠近' : '请确认设备支持并开启 NFC'),
               trailing: IconButton(
                 tooltip: '刷新状态',
                 onPressed: () async {
                   await _refreshNfcStatus();
                   if (hardwareStatus == 'NFC 已就绪') await _startReader();
                 },
-                icon: const Icon(Icons.refresh),
+                icon: const Icon(Icons.refresh_rounded),
               ),
             ),
           ),
-          const SizedBox(height: 18),
+          const SizedBox(height: 26),
+          Text('当前配置', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 10),
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    children: [
-                      Container(
-                        width: 36,
-                        height: 36,
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFE9EAF8),
-                          borderRadius: BorderRadius.circular(11),
-                        ),
-                        child: const Icon(Icons.nfc, color: Color(0xFF6674B7)),
-                      ),
-                      const SizedBox(width: 10),
-                      const Expanded(
-                        child: Text(
-                          '当前 NFC 配置',
-                          style: TextStyle(
-                            fontWeight: FontWeight.w800,
-                            color: _ink,
-                          ),
-                        ),
-                      ),
-                      Text(
-                        sourceLabel(source),
-                        style: const TextStyle(fontSize: 11, color: _muted),
-                      ),
-                    ],
-                  ),
+                  Row(children: [
+                    Expanded(
+                        child: Text('标签内容', style: theme.textTheme.titleSmall)),
+                    Text(sourceLabel(source),
+                        style: theme.textTheme.labelMedium
+                            ?.copyWith(color: colors.onSurfaceVariant)),
+                  ]),
                   const SizedBox(height: 16),
                   TextField(
                     controller: urlController,
                     keyboardType: TextInputType.url,
                     decoration: const InputDecoration(
-                      labelText: '跳转 URL',
-                      prefixIcon: Icon(Icons.link),
-                    ),
+                        labelText: '跳转 URL',
+                        prefixIcon: Icon(Icons.link_rounded)),
                   ),
                   const SizedBox(height: 12),
                   TextField(
                     controller: packageController,
                     decoration: const InputDecoration(
-                      labelText: '应用包名',
-                      prefixIcon: Icon(Icons.apps_outlined),
-                    ),
+                        labelText: '应用包名',
+                        prefixIcon: Icon(Icons.apps_rounded)),
                   ),
                   if (lastTagText.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    Text(
-                      '标签文本：$lastTagText',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12, color: _muted),
-                    ),
+                    const SizedBox(height: 12),
+                    Text('标签文本：$lastTagText',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall
+                            ?.copyWith(color: colors.onSurfaceVariant)),
                   ],
-                  const SizedBox(height: 14),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: FilledButton.icon(
-                          onPressed: _mock,
-                          icon: Icon(widget.store.nfcDispatchArmed
-                              ? Icons.undo_rounded
-                              : Icons.key_outlined),
-                          label: Text(reading
-                              ? '处理中'
-                              : widget.store.nfcDispatchArmed
-                                  ? '取消登记'
-                                  : '模拟 NFC'),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      OutlinedButton.icon(
-                        onPressed: _saveTemplate,
-                        icon: const Icon(Icons.bookmark_add_outlined),
-                        label: const Text('保存'),
-                      ),
-                    ],
-                  ),
-                  if (widget.store.nfcDispatchArmed) ...[
-                    const SizedBox(height: 10),
-                    const Row(
-                      children: [
-                        Icon(Icons.hourglass_top_rounded,
-                            size: 16, color: _teal),
-                        SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            'NFC 已登记，到「路线模拟」点「开始模拟」时会自动跳转目标应用。',
-                            style: TextStyle(fontSize: 12, color: _muted),
-                          ),
-                        ),
-                      ],
+                  const SizedBox(height: 16),
+                  Wrap(spacing: 8, runSpacing: 8, children: [
+                    FilledButton.icon(
+                      onPressed: reading ? null : _mock,
+                      icon: Icon(widget.store.nfcDispatchArmed
+                          ? Icons.undo_rounded
+                          : Icons.contactless_rounded),
+                      label: Text(reading
+                          ? '处理中'
+                          : widget.store.nfcDispatchArmed
+                              ? '取消登记'
+                              : '模拟 NFC'),
                     ),
-                  ],
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextButton.icon(
-                          onPressed: _read,
-                          icon: const Icon(Icons.contactless_outlined),
-                          label: const Text('读取标签'),
-                        ),
-                      ),
-                      Expanded(
-                        child: TextButton.icon(
-                          onPressed: _copyUrl,
-                          icon: const Icon(Icons.copy_outlined),
-                          label: const Text('复制地址'),
-                        ),
-                      ),
-                    ],
-                  ),
+                    FilledButton.tonalIcon(
+                      onPressed: _saveTemplate,
+                      icon: const Icon(Icons.bookmark_add_outlined),
+                      label: const Text('保存配置'),
+                    ),
+                  ]),
+                  if (widget.store.nfcDispatchArmed)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: Text('已登记，开始路线模拟后将自动跳转。',
+                          style: theme.textTheme.bodySmall
+                              ?.copyWith(color: colors.primary)),
+                    ),
+                  const SizedBox(height: 8),
+                  Wrap(spacing: 4, children: [
+                    TextButton.icon(
+                        onPressed: _read,
+                        icon: const Icon(Icons.nfc_rounded),
+                        label: const Text('读取标签')),
+                    TextButton.icon(
+                        onPressed: _copyUrl,
+                        icon: const Icon(Icons.copy_outlined),
+                        label: const Text('复制地址')),
+                  ]),
                 ],
               ),
             ),
           ),
-          const SizedBox(height: 18),
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: _shareNfc,
-                  icon: const Icon(Icons.cloud_upload_outlined),
-                  label: const Text('共享 NFC'),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: _downloadSharedNfc,
-                  icon: const Icon(Icons.cloud_download_outlined),
-                  label: const Text('下载共享'),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 22),
-          const _SectionTitle(title: '本地配置'),
+          const SizedBox(height: 26),
+          Text('本地配置', style: theme.textTheme.titleMedium),
           const SizedBox(height: 10),
           if (widget.store.nfcConfigs.isEmpty)
             const Card(
-              child: Padding(
-                padding: EdgeInsets.all(18),
-                child: Row(
-                  children: [
-                    Icon(Icons.bookmark_border, color: _muted),
-                    SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        '保存一个配置后，下次可以直接载入。',
-                        style: TextStyle(color: _muted),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            )
+                child: ListTile(
+              leading: Icon(Icons.bookmark_border),
+              title: Text('还没有保存的配置'),
+              subtitle: Text('保存后可在这里快速载入'),
+            ))
           else
-            ...widget.store.nfcConfigs.map(
-              (config) => Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: Card(
-                  child: ListTile(
-                    leading: const Icon(Icons.bookmark_outline, color: _teal),
-                    title: Text(
-                      config.name,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
+            ...widget.store.nfcConfigs.map((config) => Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Card(
+                      child: ListTile(
+                    leading: const Icon(Icons.bookmark_outline),
+                    title: Text(config.name,
+                        maxLines: 1, overflow: TextOverflow.ellipsis),
                     subtitle: Text(
-                      '${config.packageName} · ${sourceLabel(config.source)}',
-                      style: const TextStyle(fontSize: 12),
-                    ),
+                        '${config.packageName} · ${sourceLabel(config.source)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    onTap: () => _loadTemplate(config),
                     trailing: PopupMenuButton<String>(
+                      tooltip: '配置操作',
                       onSelected: (value) {
-                        if (value == 'load') {
-                          _loadTemplate(config);
-                        } else if (value == 'delete') {
-                          _deleteTemplate(config);
-                        }
+                        if (value == 'load') _loadTemplate(config);
+                        if (value == 'delete') _deleteTemplate(config);
                       },
                       itemBuilder: (context) => const [
                         PopupMenuItem(value: 'load', child: Text('载入配置')),
                         PopupMenuItem(value: 'delete', child: Text('删除配置')),
                       ],
                     ),
-                  ),
-                ),
-              ),
-            ),
+                  )),
+                )),
         ],
       ),
     );
@@ -3565,7 +3138,13 @@ class _NfcPageState extends State<NfcPage> {
 
   /// 模拟 NFC。模拟已在跑就立刻跳转；没跑则只登记，等「开始模拟」再触发。
   Future<void> _mock() async {
+    if (widget.store.nfcDispatchArmed && !widget.store.simulationRunning) {
+      widget.store.armNfcDispatch(false);
+      if (mounted) _toast(context, '已取消登记，开始模拟时不会自动跳转。');
+      return;
+    }
     await _saveFields();
+    if (!mounted) return;
     final url = urlController.text.trim();
     final packageName = packageController.text.trim();
     if (url.isEmpty || packageName.isEmpty) {
@@ -3574,11 +3153,6 @@ class _NfcPageState extends State<NfcPage> {
     }
     if (widget.store.simulationRunning) {
       await _dispatchNow();
-      return;
-    }
-    if (widget.store.nfcDispatchArmed) {
-      widget.store.armNfcDispatch(false);
-      if (mounted) _toast(context, '已取消登记，开始模拟时不会自动跳转。');
       return;
     }
     widget.store.armNfcDispatch(true);
@@ -3607,7 +3181,7 @@ class _NfcPageState extends State<NfcPage> {
     } on MissingPluginException {
       if (mounted) _toast(context, 'NFC 平台桥接未启用，配置已保存');
     } on PlatformException catch (error) {
-      if (mounted) _toast(context, error.message ?? 'NFC 桥接不可用');
+      if (mounted) _toast(context, _platformErrorMessage(error, 'NFC 桥接不可用'));
     }
   }
 
@@ -3616,6 +3190,7 @@ class _NfcPageState extends State<NfcPage> {
     try {
       final result = await const MethodChannel('schoolrun/platform')
           .invokeMethod<Map<dynamic, dynamic>>('readNfc');
+      if (!mounted) return;
       if (result != null) {
         setState(() {
           urlController.text = result['url'] as String? ?? '';
@@ -3631,7 +3206,7 @@ class _NfcPageState extends State<NfcPage> {
     } on MissingPluginException {
       if (mounted) _toast(context, 'NFC 读取需要 Android 平台桥接');
     } on PlatformException catch (error) {
-      if (mounted) _toast(context, error.message ?? 'NFC 读取失败');
+      if (mounted) _toast(context, _platformErrorMessage(error, 'NFC 读取失败'));
     } finally {
       if (mounted) setState(() => reading = false);
     }
@@ -3721,216 +3296,12 @@ class _NfcPageState extends State<NfcPage> {
     );
     if (confirmed == true) await widget.store.deleteNfcTemplate(config);
   }
-
-  /// 共享当前/选择的 NFC 配置到服务器。
-  Future<void> _shareNfc() async {
-    if (widget.store.shareBaseUrl.isEmpty) {
-      _toast(context, '请先在「共享中心」填写服务器地址');
-      return;
-    }
-    await _saveFields();
-    final nameController = TextEditingController(
-      text: widget.store.nfcConfigs.isNotEmpty
-          ? widget.store.nfcConfigs.first.name
-          : 'nfc_${DateTime.now().millisecondsSinceEpoch}',
-    );
-    final urlControllerLocal = TextEditingController(text: urlController.text);
-    final packageControllerLocal =
-        TextEditingController(text: packageController.text);
-    var shareSource = source;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: const Text('共享 NFC 配置'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (widget.store.nfcConfigs.isNotEmpty)
-                  DropdownButtonFormField<String>(
-                    decoration: const InputDecoration(labelText: '从本地配置载入'),
-                    items: widget.store.nfcConfigs
-                        .map((item) => DropdownMenuItem(
-                              value: item.name,
-                              child: Text(item.name),
-                            ))
-                        .toList(),
-                    onChanged: (value) {
-                      if (value == null) return;
-                      final config = widget.store.nfcConfigs
-                          .firstWhere((item) => item.name == value);
-                      setDialogState(() {
-                        nameController.text = config.name;
-                        urlControllerLocal.text = config.url;
-                        packageControllerLocal.text = config.packageName;
-                        shareSource = config.source;
-                      });
-                    },
-                  ),
-                TextField(
-                  controller: nameController,
-                  decoration: const InputDecoration(labelText: '配置名称'),
-                ),
-                TextField(
-                  controller: urlControllerLocal,
-                  decoration: const InputDecoration(labelText: '跳转 URL'),
-                ),
-                TextField(
-                  controller: packageControllerLocal,
-                  decoration: const InputDecoration(labelText: '应用包名'),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('上传'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (confirmed != true) {
-      nameController.dispose();
-      urlControllerLocal.dispose();
-      packageControllerLocal.dispose();
-      return;
-    }
-    final name = nameController.text.trim();
-    final url = urlControllerLocal.text.trim();
-    final packageName = packageControllerLocal.text.trim();
-    if (name.isEmpty || url.isEmpty || packageName.isEmpty) {
-      nameController.dispose();
-      urlControllerLocal.dispose();
-      packageControllerLocal.dispose();
-      _toast(context, '名称、URL 与包名都不能为空');
-      return;
-    }
-    try {
-      final config = NfcConfig(
-        name: name,
-        url: url,
-        packageName: packageName,
-        source: shareSource,
-      );
-      await ShareApi(widget.store.shareBaseUrl, token: widget.store.authToken)
-          .uploadNfc(config);
-      await widget.store.saveNfcTemplate(config);
-      if (mounted) _toast(context, 'NFC 配置已共享');
-    } catch (error) {
-      if (mounted) _toast(context, '共享失败：$error');
-    } finally {
-      nameController.dispose();
-      urlControllerLocal.dispose();
-      packageControllerLocal.dispose();
-    }
-  }
-
-  /// 下载共享 NFC。后端此接口公开，不需要登录。
-  Future<void> _downloadSharedNfc() async {
-    if (widget.store.shareBaseUrl.isEmpty) {
-      _toast(context, '请先在「共享中心」填写服务器地址');
-      return;
-    }
-    try {
-      final values = await ShareApi(
-        widget.store.shareBaseUrl,
-        token: widget.store.authToken,
-      ).sharedNfc();
-      if (!mounted) return;
-      if (values.isEmpty) {
-        _toast(context, '服务器上还没有共享 NFC 配置');
-        return;
-      }
-      final selected = await _pickSharedNfc(values);
-      if (selected == null) return;
-      setState(() {
-        urlController.text = selected.url;
-        packageController.text = selected.packageName;
-        source = selected.source;
-        lastTagText = '';
-      });
-      await widget.store.saveNfcTemplate(selected);
-      await _saveFields();
-      if (mounted) _toast(context, '共享 NFC 配置已载入并保存');
-    } catch (error) {
-      if (mounted) _toast(context, '下载失败：$error');
-    }
-  }
-
-  Future<NfcConfig?> _pickSharedNfc(List<NfcConfig> values) async {
-    var query = '';
-    return showDialog<NfcConfig>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          final filtered = values
-              .where((item) => '${item.name}${item.packageName}${item.url}'
-                  .toLowerCase()
-                  .contains(query.toLowerCase()))
-              .toList();
-          return AlertDialog(
-            title: const Text('选择共享 NFC'),
-            content: SizedBox(
-              width: 460,
-              height: 380,
-              child: Column(
-                children: [
-                  TextField(
-                    autofocus: true,
-                    onChanged: (value) => setDialogState(() => query = value),
-                    decoration: const InputDecoration(
-                      hintText: '搜索名称 / 包名 / URL',
-                      prefixIcon: Icon(Icons.search),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Expanded(
-                    child: filtered.isEmpty
-                        ? const Center(child: Text('没有匹配结果'))
-                        : ListView.builder(
-                            itemCount: filtered.length,
-                            itemBuilder: (context, index) {
-                              final item = filtered[index];
-                              return ListTile(
-                                dense: true,
-                                leading: const Icon(Icons.nfc, color: _teal),
-                                title: Text(item.name),
-                                subtitle: Text(
-                                  '${item.packageName} · ${sourceLabel(item.source)}',
-                                  style: const TextStyle(fontSize: 11),
-                                ),
-                                onTap: () => Navigator.pop(context, item),
-                              );
-                            },
-                          ),
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('取消'),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-  }
 }
 
 String sourceLabel(String source) => switch (source) {
       'nfc' => '读取标签',
       'saved' => '本地配置',
-      'shared' => '共享配置',
+      'shared' => '已保存配置',
       _ => '手动输入',
     };
 
@@ -3952,13 +3323,13 @@ class _DebugLabPageState extends State<DebugLabPage> {
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(
             title: const Text('调试算法实验室',
-                style: TextStyle(fontWeight: FontWeight.w800))),
+                style: TextStyle(fontWeight: FontWeight.w600))),
         body: ListView(
           padding: const EdgeInsets.fromLTRB(20, 4, 20, 30),
           children: [
             const Text('离线验证',
                 style: TextStyle(
-                    fontSize: 16, fontWeight: FontWeight.w800, color: _ink)),
+                    fontSize: 16, fontWeight: FontWeight.w600, color: _ink)),
             const SizedBox(height: 8),
             const Text('这里生成测试数据，不会注入系统定位或传感器。',
                 style: TextStyle(color: _muted)),
@@ -3971,7 +3342,7 @@ class _DebugLabPageState extends State<DebugLabPage> {
                     children: [
                       const Text('步频数据生成',
                           style: TextStyle(
-                              fontWeight: FontWeight.w800, color: _ink)),
+                              fontWeight: FontWeight.w600, color: _ink)),
                       const SizedBox(height: 12),
                       Row(children: [
                         const Text('步频'),
@@ -4046,6 +3417,7 @@ class _DebugLabPageState extends State<DebugLabPage> {
   Future<void> _run() async {
     setState(() => running = true);
     await Future<void>.delayed(const Duration(milliseconds: 300));
+    if (!mounted) return;
     final strideMeters = cadence * .8 / 60;
     final steps = List<double>.generate(
         sampleCount, (index) => strideMeters + math.sin(index / 3) * .04);
@@ -4076,808 +3448,193 @@ class _DebugLabPageState extends State<DebugLabPage> {
   }
 }
 
-class ShareCenterPage extends StatefulWidget {
-  const ShareCenterPage({required this.store, super.key});
-  final AppStore store;
-
-  @override
-  State<ShareCenterPage> createState() => _ShareCenterPageState();
-}
-
-class _ShareCenterPageState extends State<ShareCenterPage> {
-  bool get loggedIn => widget.store.authToken.isNotEmpty;
-  bool busy = false;
-  List<SharedSimulationConfig> sharedConfigs = const [];
-  AppClientConfig? clientConfig;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadClientConfig();
-  }
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(
-          title: const Text(
-            '共享中心',
-            style: TextStyle(fontWeight: FontWeight.w800),
-          ),
-        ),
-        body: ListView(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 30),
-          children: [
-            Card(
-              child: ListTile(
-                leading: Icon(
-                  loggedIn ? Icons.verified_user : Icons.cloud_off_outlined,
-                  color: _teal,
-                ),
-                title: Text(
-                  loggedIn ? '已登录：${widget.store.accountName}' : '未登录共享服务',
-                  style: const TextStyle(fontWeight: FontWeight.w800),
-                ),
-                subtitle: Text(
-                  loggedIn
-                      ? '${widget.store.testerTypeLabel.isEmpty ? '内部账号' : widget.store.testerTypeLabel} · ${widget.store.shareBaseUrl}'
-                      : widget.store.shareBaseUrl.isEmpty
-                          ? '先填写服务器地址；浏览与下载共享数据不需要登录'
-                          : '服务器：${widget.store.shareBaseUrl}',
-                  style: const TextStyle(fontSize: 12, color: _muted),
-                ),
-                trailing: loggedIn
-                    ? PopupMenuButton<String>(
-                        onSelected: (value) {
-                          if (value == 'switch') _login();
-                          if (value == 'logout')
-                            widget.store.clearShareSession();
-                        },
-                        itemBuilder: (context) => const [
-                          PopupMenuItem(value: 'switch', child: Text('切换账号')),
-                          PopupMenuItem(value: 'logout', child: Text('退出登录')),
-                        ],
-                      )
-                    : TextButton(onPressed: _login, child: const Text('登录')),
-              ),
-            ),
-            const SizedBox(height: 10),
-            Card(
-              child: ListTile(
-                leading: const Icon(Icons.dns_outlined, color: _teal),
-                title: const Text('服务器地址'),
-                subtitle: Text(
-                  widget.store.shareBaseUrl.isEmpty
-                      ? '未配置（例如 http://10.0.2.2:8000/）'
-                      : widget.store.shareBaseUrl,
-                  style: const TextStyle(fontSize: 12, color: _muted),
-                ),
-                trailing: const Icon(Icons.edit_outlined),
-                onTap: _editServer,
-              ),
-            ),
-            if (clientConfig != null && clientConfig!.hasNotice) ...[
-              const SizedBox(height: 10),
-              Card(
-                color: const Color(0xFFFFF7E8),
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          const Icon(Icons.campaign_outlined, color: _coral),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              clientConfig!.noticeTitle.isEmpty
-                                  ? '公告'
-                                  : clientConfig!.noticeTitle,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w800,
-                                color: _ink,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (clientConfig!.noticeMessage.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          clientConfig!.noticeMessage,
-                          style: const TextStyle(
-                            fontSize: 13,
-                            height: 1.5,
-                            color: _ink,
-                          ),
-                        ),
-                      ],
-                      if (clientConfig!.qqGroupNumber.isNotEmpty ||
-                          clientConfig!.bilibiliUrl.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 12,
-                          children: [
-                            if (clientConfig!.qqGroupNumber.isNotEmpty)
-                              Chip(
-                                avatar:
-                                    const Icon(Icons.groups_outlined, size: 16),
-                                label:
-                                    Text('QQ 群 ${clientConfig!.qqGroupNumber}'),
-                              ),
-                            if (clientConfig!.bilibiliUrl.isNotEmpty)
-                              ActionChip(
-                                avatar:
-                                    const Icon(Icons.ondemand_video, size: 16),
-                                label: Text(
-                                  clientConfig!.bilibiliText.isEmpty
-                                      ? 'B 站'
-                                      : clientConfig!.bilibiliText,
-                                ),
-                                onPressed: () =>
-                                    const MethodChannel('schoolrun/platform')
-                                        .invokeMethod<bool>(
-                                  'openUrl',
-                                  {'url': clientConfig!.bilibiliUrl},
-                                ),
-                              ),
-                          ],
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-            ],
-            const SizedBox(height: 16),
-            const _SectionTitle(title: '共享路线'),
-            const SizedBox(height: 8),
-            ...widget.store.routes.map((route) => Card(
-                  child: ListTile(
-                    leading: Icon(
-                      route.shared ? Icons.cloud_done : Icons.alt_route,
-                      color: route.shared ? _teal : _muted,
-                    ),
-                    title: Text(route.name),
-                    subtitle: Text(
-                      route.shared
-                          ? '已上传到共享服务器'
-                          : '${route.points.length} 个点 · 仅本地',
-                      style: const TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    trailing: Switch(
-                      value: route.shared,
-                      onChanged: (value) => _toggleRoute(route, value),
-                    ),
-                  ),
-                )),
-            if (widget.store.routes.isEmpty)
-              const Card(
-                child: ListTile(
-                  leading: Icon(Icons.alt_route, color: _muted),
-                  title: Text('暂无路线'),
-                  subtitle: Text('先在路线库创建一条路线',
-                      style: TextStyle(color: _muted, fontSize: 12)),
-                ),
-              ),
-            const SizedBox(height: 10),
-            Card(
-              child: Column(
-                children: [
-                  ListTile(
-                    leading: const Icon(Icons.nfc, color: _teal),
-                    title: const Text('共享 NFC'),
-                    subtitle: Text(
-                      '${widget.store.nfcConfigs.length} 个本地配置',
-                      style: const TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    trailing: const Icon(Icons.cloud_upload_outlined),
-                    onTap: _uploadNfcDialog,
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading:
-                        const Icon(Icons.cloud_download_outlined, color: _teal),
-                    title: const Text('下载共享路线'),
-                    subtitle: const Text('把服务器上的非隐私路线保存到本地',
-                        style: TextStyle(fontSize: 12, color: _muted)),
-                    trailing: busy
-                        ? const SizedBox(
-                            width: 20,
-                            height: 20,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.chevron_right),
-                    onTap: busy ? null : _downloadRoutes,
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.tune, color: _teal),
-                    title: const Text('共享模拟配置'),
-                    subtitle: Text(
-                      sharedConfigs.isEmpty
-                          ? '加载服务器上的速度和步频配置'
-                          : '${sharedConfigs.length} 个共享配置',
-                      style: const TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    trailing: const Icon(Icons.cloud_download_outlined),
-                    onTap: busy ? null : _loadSimulationConfigs,
-                  ),
-                ],
-              ),
-            ),
-            if (widget.store.routes.isNotEmpty)
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton.icon(
-                  onPressed: _uploadSimulationConfig,
-                  icon: const Icon(Icons.cloud_upload_outlined),
-                  label: const Text('上传当前模拟配置'),
-                ),
-              ),
-            if (sharedConfigs.isNotEmpty) ...[
-              const SizedBox(height: 14),
-              const _SectionTitle(title: '服务器模拟配置'),
-              const SizedBox(height: 8),
-              ...sharedConfigs.map((item) => Card(
-                    child: ListTile(
-                      title: Text(item.name),
-                      subtitle: Text(
-                        '${item.config.mode == SimulationMode.speed ? '速度' : '步频'} · ${item.author.isEmpty ? '共享配置' : item.author}',
-                        style: const TextStyle(fontSize: 12, color: _muted),
-                      ),
-                      trailing: TextButton(
-                        onPressed: () async {
-                          await widget.store.saveSimulation(item.config);
-                          if (mounted) _toast(context, '已应用模拟配置');
-                        },
-                        child: const Text('应用'),
-                      ),
-                    ),
-                  )),
-            ],
-          ],
-        ),
-      );
-
-  Future<void> _loadClientConfig() async {
-    if (widget.store.shareBaseUrl.isEmpty) return;
-    try {
-      final config = await ShareApi(widget.store.shareBaseUrl).clientConfig();
-      if (mounted) setState(() => clientConfig = config);
-    } catch (_) {
-      // 公告是可选能力，服务器不可达时静默忽略。
-    }
-  }
-
-  Future<void> _editServer() async {
-    final controller = TextEditingController(text: widget.store.shareBaseUrl);
-    final value = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('服务器地址'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          keyboardType: TextInputType.url,
-          decoration: const InputDecoration(
-            labelText: '例如 http://10.0.2.2:8000/',
-          ),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context), child: const Text('取消')),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, controller.text.trim()),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    controller.dispose();
-    if (value == null) return;
-    await widget.store.setShareBaseUrl(value);
-    await _loadClientConfig();
-  }
-
-  Future<void> _login() async {
-    final baseController =
-        TextEditingController(text: widget.store.shareBaseUrl);
-    final userController = TextEditingController();
-    final passwordController = TextEditingController();
-    final values = await showDialog<List<String>>(
-        context: context,
-        builder: (context) => AlertDialog(
-                title: const Text('登录共享服务'),
-                content: SingleChildScrollView(
-                  child: Column(mainAxisSize: MainAxisSize.min, children: [
-                    TextField(
-                        controller: baseController,
-                        decoration: const InputDecoration(labelText: '服务器地址')),
-                    TextField(
-                        controller: userController,
-                        decoration: const InputDecoration(labelText: '账号')),
-                    TextField(
-                        controller: passwordController,
-                        obscureText: true,
-                        decoration: const InputDecoration(labelText: '密码'))
-                  ]),
-                ),
-                actions: [
-                  TextButton(
-                      onPressed: () => Navigator.pop(context),
-                      child: const Text('取消')),
-                  FilledButton(
-                      onPressed: () => Navigator.pop(context, [
-                            baseController.text.trim(),
-                            userController.text.trim(),
-                            passwordController.text
-                          ]),
-                      child: const Text('登录'))
-                ]));
-    baseController.dispose();
-    userController.dispose();
-    passwordController.dispose();
-    if (values == null || values.any((value) => value.isEmpty)) return;
-    setState(() => busy = true);
-    try {
-      final response = await ShareApi(values[0]).login(
-        values[1],
-        values[2],
-        deviceId: widget.store.deviceId.isEmpty
-            ? 'flutter-${values[1]}'
-            : widget.store.deviceId,
-        deviceName: widget.store.deviceName.isEmpty
-            ? 'RunToolBox Flutter'
-            : widget.store.deviceName,
-      );
-      final token = response['token'] as String? ?? '';
-      if (token.isEmpty) throw const FormatException('登录响应没有 token');
-      final account = response['account'] as Map? ?? const {};
-      final username = account['username'] as String? ?? values[1];
-      final testerLabel = account['testerTypeLabel'] as String? ?? '';
-      await widget.store.saveShareSession(
-        baseUrl: values[0],
-        token: token,
-        account: username,
-        testerTypeLabel: testerLabel,
-      );
-      await _loadClientConfig();
-      if (mounted) _toast(context, '共享服务登录成功');
-    } catch (error) {
-      if (mounted) _toast(context, '登录失败：$error');
-    } finally {
-      if (mounted) setState(() => busy = false);
-    }
-  }
-
-  Future<void> _toggleRoute(RouteDefinition route, bool value) async {
-    if (widget.store.shareBaseUrl.isEmpty) {
-      _toast(context, '请先填写服务器地址');
-      return;
-    }
-    if (value) {
-      try {
-        final uploaded = await ShareApi(
-          widget.store.shareBaseUrl,
-          token: widget.store.authToken,
-        ).uploadRoute(route);
-        await widget.store.setRouteShared(
-          route,
-          true,
-          shareId: uploaded.shareId,
-        );
-        if (mounted) _toast(context, '路线已上传到共享服务器');
-      } catch (error) {
-        if (mounted) _toast(context, '上传失败：$error');
-      }
-      return;
-    }
-    await widget.store.setRouteShared(route, false);
-  }
-
-  Future<void> _uploadNfcDialog() async {
-    if (widget.store.shareBaseUrl.isEmpty) {
-      _toast(context, '请先填写服务器地址');
-      return;
-    }
-    final nameController = TextEditingController(
-      text:
-          'nfc_${DateTime.now().year}${DateTime.now().month.toString().padLeft(2, '0')}${DateTime.now().day.toString().padLeft(2, '0')}_${DateTime.now().hour.toString().padLeft(2, '0')}${DateTime.now().minute.toString().padLeft(2, '0')}${DateTime.now().second.toString().padLeft(2, '0')}',
-    );
-    final urlController = TextEditingController(text: widget.store.nfcUrl);
-    final packageController = TextEditingController(
-      text: widget.store.nfcPackage,
-    );
-    var source =
-        widget.store.nfcSource.isEmpty ? 'manual' : widget.store.nfcSource;
-    NfcConfig? picked;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: const Text('共享 NFC 配置'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (widget.store.nfcConfigs.isNotEmpty)
-                  DropdownButtonFormField<String>(
-                    initialValue: picked?.name,
-                    decoration: const InputDecoration(labelText: '从本地配置载入'),
-                    items: widget.store.nfcConfigs
-                        .map((item) => DropdownMenuItem(
-                              value: item.name,
-                              child: Text(item.name),
-                            ))
-                        .toList(),
-                    onChanged: (value) {
-                      if (value == null) return;
-                      final config = widget.store.nfcConfigs
-                          .firstWhere((item) => item.name == value);
-                      setDialogState(() {
-                        picked = config;
-                        nameController.text = config.name;
-                        urlController.text = config.url;
-                        packageController.text = config.packageName;
-                        source = config.source;
-                      });
-                    },
-                  ),
-                TextField(
-                  controller: nameController,
-                  decoration: const InputDecoration(labelText: '配置名称'),
-                ),
-                TextField(
-                  controller: urlController,
-                  decoration: const InputDecoration(labelText: '跳转 URL'),
-                ),
-                TextField(
-                  controller: packageController,
-                  decoration: const InputDecoration(labelText: '应用包名'),
-                ),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<String>(
-                  initialValue: source,
-                  decoration: const InputDecoration(labelText: '来源'),
-                  items: const [
-                    DropdownMenuItem(value: 'manual', child: Text('手动输入')),
-                    DropdownMenuItem(value: 'nfc', child: Text('读取标签')),
-                    DropdownMenuItem(value: 'saved', child: Text('本地配置')),
-                    DropdownMenuItem(value: 'shared', child: Text('共享配置')),
-                  ],
-                  onChanged: (value) => setDialogState(
-                    () => source = value ?? 'manual',
-                  ),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('上传'),
-            ),
-          ],
-        ),
-      ),
-    );
-    final name = nameController.text.trim();
-    final url = urlController.text.trim();
-    final packageName = packageController.text.trim();
-    if (confirmed != true) {
-      nameController.dispose();
-      urlController.dispose();
-      packageController.dispose();
-      return;
-    }
-    if (name.isEmpty || url.isEmpty || packageName.isEmpty) {
-      nameController.dispose();
-      urlController.dispose();
-      packageController.dispose();
-      _toast(context, '名称、URL 与包名都不能为空');
-      return;
-    }
-    setState(() => busy = true);
-    try {
-      final config = NfcConfig(
-        name: name,
-        url: url,
-        packageName: packageName,
-        source: source,
-      );
-      await ShareApi(widget.store.shareBaseUrl, token: widget.store.authToken)
-          .uploadNfc(config);
-      await widget.store.saveNfcTemplate(config);
-      if (mounted) _toast(context, 'NFC 配置上传成功');
-    } catch (error) {
-      if (mounted) _toast(context, '上传失败：$error');
-    } finally {
-      nameController.dispose();
-      urlController.dispose();
-      packageController.dispose();
-      if (mounted) setState(() => busy = false);
-    }
-  }
-
-  Future<void> _downloadRoutes() async {
-    if (widget.store.shareBaseUrl.isEmpty) {
-      _toast(context, '请先填写服务器地址');
-      return;
-    }
-    setState(() => busy = true);
-    var downloaded = 0;
-    var skipped = 0;
-    try {
-      final api = ShareApi(
-        widget.store.shareBaseUrl,
-        token: widget.store.authToken,
-      );
-      final summaries = await api.sharedRouteSummaries();
-      for (final summary in summaries) {
-        if (summary.privacyMode) {
-          skipped++;
-          continue;
-        }
-        final detail = await api.sharedRoute(summary);
-        if (!detail.hasEnoughPoints) continue;
-        await widget.store.addDownloadedRoute(detail);
-        downloaded++;
-      }
-      if (mounted) {
-        _toast(
-          context,
-          '已下载 $downloaded 条路线${skipped > 0 ? '，跳过 $skipped 条隐私路线' : ''}',
-        );
-      }
-    } catch (error) {
-      if (mounted) _toast(context, '下载失败：$error');
-    } finally {
-      if (mounted) setState(() => busy = false);
-    }
-  }
-
-  Future<void> _loadSimulationConfigs() async {
-    if (widget.store.shareBaseUrl.isEmpty) {
-      _toast(context, '请先填写服务器地址');
-      return;
-    }
-    setState(() => busy = true);
-    try {
-      final values = await ShareApi(
-        widget.store.shareBaseUrl,
-        token: widget.store.authToken,
-      ).sharedSimulationConfigs();
-      if (mounted) setState(() => sharedConfigs = values);
-      if (mounted) _toast(context, '已加载 ${values.length} 个共享模拟配置');
-    } catch (error) {
-      if (mounted) _toast(context, '加载失败：$error');
-    } finally {
-      if (mounted) setState(() => busy = false);
-    }
-  }
-
-  Future<void> _uploadSimulationConfig() async {
-    if (widget.store.shareBaseUrl.isEmpty) {
-      _toast(context, '请先填写服务器地址');
-      return;
-    }
-    final controller = TextEditingController(text: '我的模拟配置');
-    final name = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('上传模拟配置'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: '配置名称'),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context), child: const Text('取消')),
-          FilledButton(
-              onPressed: () => Navigator.pop(context, controller.text.trim()),
-              child: const Text('上传')),
-        ],
-      ),
-    );
-    controller.dispose();
-    if (name == null || name.isEmpty) return;
-    try {
-      await ShareApi(widget.store.shareBaseUrl, token: widget.store.authToken)
-          .uploadSimulationConfig(name, widget.store.simulation);
-      if (mounted) _toast(context, '模拟配置上传成功');
-    } catch (error) {
-      if (mounted) _toast(context, '上传失败：$error');
-    }
-  }
-}
-
 class MinePage extends StatelessWidget {
   const MinePage({required this.store, super.key});
   final AppStore store;
 
   @override
-  Widget build(BuildContext context) => SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(20, 18, 20, 30),
-          children: [
-            const Text(
-              '我的',
-              style: TextStyle(
-                fontSize: 25,
-                fontWeight: FontWeight.w800,
-                color: _ink,
-              ),
-            ),
-            const SizedBox(height: 6),
-            const Text('把工具调成你每天顺手的样子。', style: TextStyle(color: _muted)),
-            const SizedBox(height: 18),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 46,
-                      height: 46,
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFE4F0EB),
-                        borderRadius: BorderRadius.circular(15),
-                      ),
-                      child: const Icon(
-                        Icons.person_outline,
-                        color: _teal,
-                        size: 25,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    const Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '本地使用者',
-                            style: TextStyle(
-                              fontWeight: FontWeight.w800,
-                              color: _ink,
-                            ),
-                          ),
-                          SizedBox(height: 4),
-                          Text(
-                            '数据保存在当前设备',
-                            style: TextStyle(fontSize: 12, color: _muted),
-                          ),
-                        ],
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: '设置',
-                      onPressed: () =>
-                          _open(context, SettingsPage(store: store)),
-                      icon: const Icon(Icons.chevron_right),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 18),
-            const _SectionTitle(title: '数据概览'),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return SafeArea(
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
+        children: [
+          Text('设置与工具', style: theme.textTheme.headlineMedium),
+          const SizedBox(height: 6),
+          Text('管理本地数据与模拟偏好',
+              style: theme.textTheme.bodyMedium
+                  ?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+          const SizedBox(height: 24),
+          Row(
+            children: [
+              Expanded(
                   child: _Metric(
-                    label: '本地路线',
-                    value: '${store.routes.length}',
-                    icon: Icons.alt_route,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
+                      label: '路线',
+                      value: '${store.routes.length}',
+                      icon: Icons.route_outlined)),
+              const SizedBox(width: 8),
+              Expanded(
                   child: _Metric(
-                    label: 'NFC 配置',
-                    value: '${store.nfcConfigs.length}',
-                    icon: Icons.nfc,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
+                      label: 'NFC 配置',
+                      value: '${store.nfcConfigs.length}',
+                      icon: Icons.nfc)),
+              const SizedBox(width: 8),
+              Expanded(
                   child: _Metric(
-                    label: '历史记录',
-                    value: '${store.history.length}',
-                    icon: Icons.history,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 22),
-            const _SectionTitle(title: '工具'),
-            const SizedBox(height: 10),
-            Card(
-              child: Column(
-                children: [
-                  ListTile(
-                    leading: const Icon(Icons.settings_outlined, color: _teal),
-                    title: const Text('模拟与权限设置'),
-                    subtitle: const Text(
-                      '步频、浮动、网络定位和隐私选项',
-                      style: TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _open(context, SettingsPage(store: store)),
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.history, color: _teal),
-                    title: const Text('历史记录'),
-                    subtitle: Text(
-                      '${store.history.length} 条路线和定位记录',
-                      style: const TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _open(context, HistoryPage(store: store)),
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.menu_book_outlined, color: _teal),
-                    title: const Text('操作提示'),
-                    subtitle: const Text(
-                      '查看路线绘制、模拟和 NFC 说明',
-                      style: TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _open(context, TipsPage(store: store)),
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.science_outlined, color: _teal),
-                    title: const Text('调试算法实验室'),
-                    subtitle: const Text('步频、轨迹和传感器一致性验证',
-                        style: TextStyle(fontSize: 12, color: _muted)),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _open(context, DebugLabPage(store: store)),
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.cloud_outlined, color: _teal),
-                    title: const Text('共享中心'),
-                    subtitle: const Text('路线、NFC 和模拟配置的共享入口',
-                        style: TextStyle(fontSize: 12, color: _muted)),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _open(context, ShareCenterPage(store: store)),
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.badge_outlined, color: _teal),
-                    title: const Text('内部账号'),
-                    subtitle: Text(
-                      store.authToken.isEmpty
-                          ? '登录后可维护共享内容（使用提示、模拟配置）'
-                          : '已登录：${store.accountName}${store.testerTypeLabel.isEmpty ? '' : ' · ${store.testerTypeLabel}'}',
-                      style: const TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () =>
-                        _open(context, InternalLoginPage(store: store)),
-                  ),
-                  const Divider(height: 1),
-                ],
+                      label: '历史记录',
+                      value: '${store.history.length}',
+                      icon: Icons.history)),
+            ],
+          ),
+          const SizedBox(height: 28),
+          const _SectionTitle(title: '管理'),
+          const SizedBox(height: 10),
+          Card(
+            child: Column(children: [
+              ListTile(
+                leading: const Icon(Icons.tune_rounded),
+                title: const Text('模拟与权限设置'),
+                subtitle: const Text('速度、定位与系统权限'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _open(context, SettingsPage(store: store)),
               ),
-            ),
-            const SizedBox(height: 18),
-            const Text(
-              'RunToolBox 2.1.0',
+              const Divider(height: 1, indent: 56, endIndent: 16),
+              ListTile(
+                leading: const Icon(Icons.history_rounded),
+                title: const Text('历史记录'),
+                subtitle: Text('${store.history.length} 条记录'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _open(context, HistoryPage(store: store)),
+              ),
+            ]),
+          ),
+          const SizedBox(height: 24),
+          const _SectionTitle(title: '支持'),
+          const SizedBox(height: 10),
+          Card(
+            child: Column(children: [
+              ListTile(
+                leading: const Icon(Icons.menu_book_outlined),
+                title: const Text('使用帮助'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _open(context, TipsPage(store: store)),
+              ),
+              const Divider(height: 1, indent: 56, endIndent: 16),
+              ListTile(
+                leading: const Icon(Icons.science_outlined),
+                title: const Text('调试算法实验室'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _open(context, DebugLabPage(store: store)),
+              ),
+              const Divider(height: 1, indent: 56, endIndent: 16),
+              ListTile(
+                leading: const Icon(Icons.info_outline_rounded),
+                title: const Text('关于软件'),
+                subtitle: const Text('版本、作者和项目地址'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _open(context, const AboutAppPage()),
+              ),
+            ]),
+          ),
+          const SizedBox(height: 24),
+          FutureBuilder<String>(
+            future: installedVersion(),
+            builder: (context, snapshot) => Text(
+              'RunToolBox ${snapshot.data ?? ''}',
               textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 12, color: _muted),
+              style: theme.textTheme.bodySmall?.copyWith(color: _muted),
             ),
-          ],
-        ),
-      );
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class AboutAppPage extends StatelessWidget {
+  const AboutAppPage({super.key});
+
+  static const githubUrl = 'https://github.com/YaoZA233/SchoolRunToolBox';
+  static const giteeUrl = 'https://gitee.com/YaoZA233/SchoolRunToolBox';
+
+  Future<void> _openRepository(BuildContext context, String url) async {
+    try {
+      final opened = await const MethodChannel('schoolrun/platform')
+          .invokeMethod<bool>('openUrl', {'url': url});
+      if (opened != true && context.mounted) {
+        _toast(context, '无法打开链接，请检查浏览器设置');
+      }
+    } on PlatformException {
+      if (context.mounted) _toast(context, '无法打开链接，请检查浏览器设置');
+    } on MissingPluginException {
+      if (context.mounted) _toast(context, '当前平台不支持打开链接');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(title: const Text('关于软件')),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
+        children: [
+          Center(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(22),
+              child: Image.asset('assets/app_icon.png', width: 88, height: 88),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Text('RunToolBox',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.headlineSmall),
+          const SizedBox(height: 6),
+          FutureBuilder<String>(
+            future: installedVersion(),
+            builder: (context, snapshot) {
+              final version = snapshot.data;
+              return Text(
+                  version == null || version.isEmpty
+                      ? '版本信息不可用'
+                      : '版本 $version',
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodyMedium
+                      ?.copyWith(color: theme.colorScheme.onSurfaceVariant));
+            },
+          ),
+          const SizedBox(height: 32),
+          Text('项目', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 10),
+          Card(
+            child: Column(children: [
+              const ListTile(
+                leading: Icon(Icons.person_outline_rounded),
+                title: Text('作者'),
+                subtitle: Text('YaoZA233'),
+              ),
+              const Divider(height: 1, indent: 56, endIndent: 16),
+              ListTile(
+                leading: const Icon(Icons.code_rounded),
+                title: const Text('GitHub'),
+                subtitle: const Text('YaoZA233/SchoolRunToolBox'),
+                trailing: const Icon(Icons.open_in_new_rounded, size: 20),
+                onTap: () => _openRepository(context, githubUrl),
+              ),
+              const Divider(height: 1, indent: 56, endIndent: 16),
+              ListTile(
+                leading: const Icon(Icons.code_rounded),
+                title: const Text('Gitee'),
+                subtitle: const Text('YaoZA233/SchoolRunToolBox'),
+                trailing: const Icon(Icons.open_in_new_rounded, size: 20),
+                onTap: () => _openRepository(context, giteeUrl),
+              ),
+            ]),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _Metric extends StatelessWidget {
@@ -4898,7 +3655,7 @@ class _Metric extends StatelessWidget {
                 value,
                 style: const TextStyle(
                   fontSize: 20,
-                  fontWeight: FontWeight.w800,
+                  fontWeight: FontWeight.w600,
                   color: _ink,
                 ),
               ),
@@ -4915,236 +3672,180 @@ class SettingsPage extends StatelessWidget {
   final AppStore store;
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(
-          title:
-              const Text('设置', style: TextStyle(fontWeight: FontWeight.w800)),
-        ),
+  Widget build(BuildContext context) => AnimatedBuilder(
+        animation: store,
+        builder: (context, _) => _buildPage(context),
+      );
+
+  Widget _buildPage(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('设置')),
         body: ListView(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 30),
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
           children: [
-            const Text(
-              '模拟偏好',
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w800,
-                color: _ink,
-              ),
+            _SettingsSection(
+              title: '模拟偏好',
+              children: [
+                SwitchListTile(
+                  title: const Text('速度自然浮动'),
+                  subtitle: const Text('让模拟速度有轻微变化'),
+                  value: store.dynamicIntensity,
+                  onChanged: (value) => store.updateSettings(intensity: value),
+                ),
+                SwitchListTile(
+                  title: const Text('路线自然偏移'),
+                  subtitle: const Text('模拟移动中的横向变化'),
+                  value: store.naturalPath,
+                  onChanged: (value) => store.updateSettings(path: value),
+                ),
+                SwitchListTile(
+                  title: const Text('自然海拔变化'),
+                  subtitle: const Text('沿路线平滑生成海拔变化'),
+                  value: store.naturalAltitude,
+                  onChanged: (value) => store.updateSettings(altitude: value),
+                ),
+              ],
             ),
-            const SizedBox(height: 10),
-            Card(
-              child: Column(
-                children: [
-                  SwitchListTile(
-                    title: const Text('记住上次模拟参数'),
-                    subtitle: const Text(
-                      '速度、步频和循环次数会保存在设备上',
-                      style: TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    value: true,
-                    onChanged: (_) {},
-                  ),
-                  const Divider(height: 1),
-                  SwitchListTile(
-                    title: const Text('速度自然浮动'),
-                    subtitle: const Text(
-                      '给模拟速度增加轻微变化',
-                      style: TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    value: store.dynamicIntensity,
-                    onChanged: (value) =>
-                        store.updateSettings(intensity: value),
-                  ),
-                  const Divider(height: 1),
-                  SwitchListTile(
-                    title: const Text('路线自然偏移'),
-                    subtitle: const Text(
-                      '模拟移动中的轻微横向变化',
-                      style: TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    value: store.naturalPath,
-                    onChanged: (value) => store.updateSettings(path: value),
-                  ),
-                  const Divider(height: 1),
-                  SwitchListTile(
-                    title: const Text('自然海拔变化'),
-                    subtitle: const Text(
-                      '沿路线平滑生成海拔变化',
-                      style: TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    value: store.naturalAltitude,
-                    onChanged: (value) => store.updateSettings(altitude: value),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 12),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                child: Column(
-                  children: [
-                    const Align(
-                      alignment: Alignment.centerLeft,
-                      child: Text('悬浮摇杆速度',
-                          style: TextStyle(
-                              fontWeight: FontWeight.w800, color: _ink)),
-                    ),
+            _SettingsSection(
+              title: '悬浮摇杆',
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+                  child: Column(children: [
                     _NumberField(
                         label: '步行（m/s）',
                         value: store.walkSpeed,
                         min: .2,
                         max: 5,
                         divisions: 48,
-                        onChanged: (value) =>
-                            store.updateSettings(walk: value)),
+                        onChanged: (v) => store.updateSettings(walk: v)),
                     _NumberField(
                         label: '跑步（m/s）',
                         value: store.runSpeed,
                         min: .5,
                         max: 12,
                         divisions: 46,
-                        onChanged: (value) => store.updateSettings(run: value)),
+                        onChanged: (v) => store.updateSettings(run: v)),
                     _NumberField(
                         label: '骑行（m/s）',
                         value: store.bikeSpeed,
                         min: 1,
                         max: 30,
                         divisions: 58,
-                        onChanged: (value) =>
-                            store.updateSettings(bike: value)),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('历史定位使用随机偏移'),
-                      subtitle: const Text('打开历史位置时加入可配置的经纬度偏移',
-                          style: TextStyle(fontSize: 12, color: _muted)),
-                      value: store.randomOffset,
-                      onChanged: (value) => store.updateSettings(random: value),
-                    ),
-                    _NumberField(
-                        label: '纬度偏移（m）',
-                        value: store.latitudeOffset,
-                        min: 0,
-                        max: 50,
-                        divisions: 50,
-                        onChanged: (value) =>
-                            store.updateSettings(latitudeOffsetValue: value)),
-                    _NumberField(
-                        label: '经度偏移（m）',
-                        value: store.longitudeOffset,
-                        min: 0,
-                        max: 50,
-                        divisions: 50,
-                        onChanged: (value) =>
-                            store.updateSettings(longitudeOffsetValue: value)),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('关闭调试日志'),
-                      subtitle: const Text('减少定位与模拟过程的本地日志记录',
-                          style: TextStyle(fontSize: 12, color: _muted)),
-                      value: store.logDisabled,
-                      onChanged: (value) =>
-                          store.updateSettings(logsOff: value),
-                    ),
-                    _NumberField(
-                      label: '定位历史有效期（天）',
+                        onChanged: (v) => store.updateSettings(bike: v)),
+                  ]),
+                ),
+              ],
+            ),
+            _SettingsSection(
+              title: '历史记录',
+              children: [
+                SwitchListTile(
+                  title: const Text('历史定位随机偏移'),
+                  subtitle: const Text('打开历史位置时加入经纬度偏移'),
+                  value: store.randomOffset,
+                  onChanged: (value) => store.updateSettings(random: value),
+                ),
+                if (store.randomOffset)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Column(children: [
+                      _NumberField(
+                          label: '纬度偏移（m）',
+                          value: store.latitudeOffset,
+                          min: 0,
+                          max: 50,
+                          divisions: 50,
+                          onChanged: (v) =>
+                              store.updateSettings(latitudeOffsetValue: v)),
+                      _NumberField(
+                          label: '经度偏移（m）',
+                          value: store.longitudeOffset,
+                          min: 0,
+                          max: 50,
+                          divisions: 50,
+                          onChanged: (v) =>
+                              store.updateSettings(longitudeOffsetValue: v)),
+                    ]),
+                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                  child: _NumberField(
+                      label: '保留时间（天）',
                       value: store.historyExpirationDays.toDouble(),
                       min: 1,
                       max: 3650,
                       divisions: 3649,
-                      onChanged: (value) =>
-                          store.updateSettings(historyDays: value.round()),
-                    ),
-                  ],
+                      onChanged: (v) =>
+                          store.updateSettings(historyDays: v.round())),
                 ),
-              ),
+              ],
             ),
-            const SizedBox(height: 20),
-            const Text(
-              '系统能力',
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w800,
-                color: _ink,
-              ),
+            _SettingsSection(
+              title: '系统与定位',
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.location_on_outlined),
+                  title: const Text('模拟定位权限'),
+                  subtitle: const Text('检查系统模拟位置设置'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _showMockLocationStatus(context),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.satellite_alt_outlined),
+                  title: const Text('NMEA / 网络定位参数'),
+                  subtitle: Text(
+                      '${store.simulation.satelliteCount} 颗卫星 · HDOP ${store.simulation.hdop.toStringAsFixed(1)}'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _open(context, NmeaSettingsPage(store: store)),
+                ),
+              ],
             ),
-            const SizedBox(height: 10),
-            Card(
-              child: Column(
-                children: [
-                  SwitchListTile(
-                    title: const Text('PTL 步频限制'),
-                    subtitle: const Text(
-                      '保留原 Android 客户端的步频控制开关',
-                      style: TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    value: store.ptlEnabled,
-                    onChanged: (value) => store.updateSettings(ptl: value),
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading:
-                        const Icon(Icons.location_on_outlined, color: _teal),
-                    title: const Text('模拟定位权限'),
-                    subtitle: const Text(
-                      '查看是否已设为「模拟位置信息应用」',
-                      style: TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _showMockLocationStatus(context),
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.nfc_outlined, color: _teal),
-                    title: const Text('NFC 状态'),
-                    subtitle: const Text(
-                      '由 Android 平台桥接检查硬件状态',
-                      style: TextStyle(fontSize: 12, color: _muted),
-                    ),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _toast(context, 'NFC 状态会在使用 NFC 工具时检查。'),
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading:
-                        const Icon(Icons.satellite_alt_outlined, color: _teal),
-                    title: const Text('NMEA / 网络定位参数'),
-                    subtitle: Text(
-                        '${store.simulation.satelliteCount} 颗卫星 · HDOP ${store.simulation.hdop.toStringAsFixed(1)}',
-                        style: const TextStyle(fontSize: 12, color: _muted)),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _open(context, NmeaSettingsPage(store: store)),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 20),
-            const Text(
-              '关于',
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w800,
-                color: _ink,
-              ),
-            ),
-            const SizedBox(height: 10),
-            Card(
-              child: Column(
-                children: [
-                  const ListTile(
-                    leading: Icon(Icons.info_outline, color: _teal),
-                    title: Text('版本'),
-                    trailing: Text('v2.1.0', style: TextStyle(color: _muted)),
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.shield_outlined, color: _teal),
-                    title: const Text('用户协议与免责声明'),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _showLegal(context),
-                  ),
-                ],
-              ),
+            _SettingsSection(
+              title: '关于',
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.system_update_outlined),
+                  title: const Text('检查更新'),
+                  subtitle: FutureBuilder<String>(
+                      future: installedVersion(),
+                      builder: (context, snapshot) =>
+                          Text('当前版本 ${snapshot.data ?? '—'}')),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => checkForUpdates(context, store.updateSource),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.cloud_download_outlined),
+                  title: const Text('更新源'),
+                  subtitle:
+                      Text(store.updateSource == 'gitee' ? 'Gitee' : 'GitHub'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    final source = await showDialog<String>(
+                      context: context,
+                      builder: (dialogContext) => SimpleDialog(
+                        title: const Text('选择更新源'),
+                        children: [
+                          SimpleDialogOption(
+                              onPressed: () =>
+                                  Navigator.pop(dialogContext, 'gitee'),
+                              child: const Text('Gitee')),
+                          SimpleDialogOption(
+                              onPressed: () =>
+                                  Navigator.pop(dialogContext, 'github'),
+                              child: const Text('GitHub')),
+                        ],
+                      ),
+                    );
+                    if (source != null) await store.setUpdateSource(source);
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.shield_outlined),
+                  title: const Text('用户协议与免责声明'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _showLegal(context),
+                ),
+              ],
             ),
           ],
         ),
@@ -5157,6 +3858,25 @@ class SettingsPage extends StatelessWidget {
           content:
               Text('本项目仅供合法合规的开发、调试、学习与研究用途。请勿用于作弊、绕过平台规则、冒充第三方软件或其他违法违规用途。'),
           actions: [CloseButton()],
+        ),
+      );
+}
+
+class _SettingsSection extends StatelessWidget {
+  const _SettingsSection({required this.title, required this.children});
+  final String title;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.only(bottom: 24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title, style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 10),
+            Card(child: Column(children: children)),
+          ],
         ),
       );
 }
@@ -5179,62 +3899,79 @@ class _NmeaSettingsPageState extends State<NmeaSettingsPage> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(
-            title: const Text('NMEA / 网络定位',
-                style: TextStyle(fontWeight: FontWeight.w800))),
-        body: ListView(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 30),
-          children: [
-            const Text('系统定位数据',
-                style: TextStyle(
-                    fontSize: 16, fontWeight: FontWeight.w800, color: _ink)),
-            const SizedBox(height: 8),
-            const Text('这些参数会随模拟位置写入 Android Location 的扩展数据。',
-                style: TextStyle(color: _muted)),
-            const SizedBox(height: 12),
-            Card(
-                child: Column(children: [
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(title: const Text('NMEA / 网络定位')),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('系统定位数据', style: theme.textTheme.headlineSmall),
+                const SizedBox(height: 8),
+                Text('这些参数会随模拟位置写入 Android Location 的扩展数据。',
+                    style: theme.textTheme.bodyMedium
+                        ?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+              ],
+            ),
+          ),
+          const SizedBox(height: 24),
+          Card(
+            clipBehavior: Clip.antiAlias,
+            child: Column(children: [
               SwitchListTile(
-                  title: const Text('网络定位模拟'),
-                  subtitle: const Text('允许模拟位置携带网络定位状态',
-                      style: TextStyle(fontSize: 12, color: _muted)),
-                  value: config.networkSimulation,
-                  onChanged: (value) =>
-                      _change(config.copyWith(networkSimulation: value))),
-              const Divider(height: 1),
+                secondary: const Icon(Icons.cell_tower_outlined),
+                title: const Text('网络定位模拟'),
+                subtitle: const Text('允许模拟位置携带网络定位状态'),
+                value: config.networkSimulation,
+                onChanged: (value) =>
+                    _change(config.copyWith(networkSimulation: value)),
+              ),
+              const Divider(height: 1, indent: 16, endIndent: 16),
               ListTile(
-                  title: const Text('卫星数量'),
-                  trailing: Text('${config.satelliteCount} 颗'),
-                  onTap: () => _numberDialog(
-                      '卫星数量',
-                      config.satelliteCount.toDouble(),
-                      1,
-                      12,
-                      (value) => _change(
-                          config.copyWith(satelliteCount: value.round())))),
-              const Divider(height: 1),
+                leading: const Icon(Icons.satellite_alt_outlined),
+                title: const Text('卫星数量'),
+                subtitle: Text('${config.satelliteCount} 颗'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => _numberDialog(
+                    '卫星数量',
+                    config.satelliteCount.toDouble(),
+                    1,
+                    12,
+                    (value) => _change(
+                        config.copyWith(satelliteCount: value.round()))),
+              ),
               ListTile(
-                  title: const Text('信号质量'),
-                  trailing: Text(_qualityName(config.signalQuality)),
-                  onTap: () => _qualityDialog()),
-              const Divider(height: 1),
+                leading: const Icon(Icons.signal_cellular_alt),
+                title: const Text('信号质量'),
+                subtitle: Text(_qualityName(config.signalQuality)),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: _qualityDialog,
+              ),
               ListTile(
-                  title: const Text('HDOP'),
-                  trailing: Text(config.hdop.toStringAsFixed(1)),
-                  onTap: () => _numberDialog('HDOP', config.hdop, .5, 9,
-                      (value) => _change(config.copyWith(hdop: value)))),
-            ])),
-            const SizedBox(height: 14),
-            Card(
-                child: ListTile(
-                    leading: const Icon(Icons.info_outline, color: _teal),
-                    title: const Text('更新间隔'),
-                    subtitle: Text('${config.tickMillis} ms，与路线模拟节拍一致',
-                        style: const TextStyle(fontSize: 12, color: _muted)))),
-          ],
-        ),
-      );
+                leading: const Icon(Icons.gps_fixed),
+                title: const Text('HDOP'),
+                subtitle: Text(config.hdop.toStringAsFixed(1)),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => _numberDialog('HDOP', config.hdop, .5, 9,
+                    (value) => _change(config.copyWith(hdop: value))),
+              ),
+            ]),
+          ),
+          const SizedBox(height: 16),
+          ListTile(
+            leading: const Icon(Icons.schedule_outlined),
+            title: const Text('更新间隔'),
+            subtitle: Text('${config.tickMillis} ms · 与路线模拟节拍一致'),
+          ),
+        ],
+      ),
+    );
+  }
 
   void _change(SimulationConfig next) {
     setState(() => config = next);
@@ -5291,10 +4028,15 @@ class HistoryPage extends StatelessWidget {
   final AppStore store;
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) => AnimatedBuilder(
+        animation: store,
+        builder: (context, _) => _buildPage(context),
+      );
+
+  Widget _buildPage(BuildContext context) => Scaffold(
         appBar: AppBar(
           title:
-              const Text('历史记录', style: TextStyle(fontWeight: FontWeight.w800)),
+              const Text('历史记录', style: TextStyle(fontWeight: FontWeight.w600)),
           actions: [
             if (store.history.isNotEmpty)
               IconButton(
@@ -5324,7 +4066,7 @@ class HistoryPage extends StatelessWidget {
                   return Card(
                     child: ListTile(
                       leading: CircleAvatar(
-                        backgroundColor: const Color(0xFFE4F0EB),
+                        backgroundColor: const Color(0xFFE7EDF8),
                         foregroundColor: _teal,
                         child: Icon(
                           item.kind == 'nfc' ? Icons.nfc : Icons.alt_route,
@@ -5392,7 +4134,8 @@ class HistoryPage extends StatelessWidget {
       );
       if (context.mounted) _toast(context, '已发送历史位置，可在目标应用中查看');
     } on PlatformException catch (error) {
-      if (context.mounted) _toast(context, error.message ?? '历史位置发送失败');
+      if (context.mounted)
+        _toast(context, _platformErrorMessage(error, '历史位置发送失败'));
     }
   }
 
@@ -5461,7 +4204,6 @@ class HistoryPage extends StatelessWidget {
 
 class TipsPage extends StatefulWidget {
   const TipsPage({this.store, super.key});
-
   final AppStore? store;
 
   @override
@@ -5469,324 +4211,49 @@ class TipsPage extends StatefulWidget {
 }
 
 class _TipsPageState extends State<TipsPage> {
-  final controller = TextEditingController();
-  List<UsageTipSummary> remoteTips = const [];
-  bool remoteLoaded = false;
-  bool loading = false;
-  final tips = const [
+  String query = '';
+  static const tips = [
     ('绘制路线', '搜索地点后移动到目标位置，点击地图依次添加路线点。完成后可以闭合路线、自动加点、减点或平滑近直角。'),
-    ('路线模拟', '默认速度为 15m/s、循环次数为 100。可以切换为按步频模拟，开始后保持目标应用处于小窗或分屏状态。'),
-    ('NFC 工具', '读取公开 NFC，或填写跳转 URL 和包名进行模拟。常用配置可以保存到本地，之后直接载入。'),
-    ('隐私路线', '隐私共享路线在模拟时会隐藏地图内容，但路线进度和模拟过程仍然正常执行。'),
-    ('系统权限', '模拟定位需要在 Android 开发者选项中选择当前应用作为模拟位置信息应用；NFC 功能需要设备支持 NFC。'),
+    ('路线模拟', '选择保存的路线，可以按速度或步频模拟，并调整循环次数。'),
+    ('NFC 工具', '读取公开 NFC，或填写跳转 URL 和包名。常用配置可以保存到本地。'),
+    ('系统权限', '模拟定位需要在 Android 开发者选项中选择本应用；NFC 功能需要设备支持并开启 NFC。'),
   ];
 
   @override
-  void initState() {
-    super.initState();
-    _loadRemoteTips();
-  }
-
-  Future<void> _loadRemoteTips() async {
-    final store = widget.store;
-    if (store == null || store.shareBaseUrl.isEmpty) return;
-    setState(() => loading = true);
-    try {
-      final values = await ShareApi(
-        store.shareBaseUrl,
-        token: store.authToken,
-      ).usageTips();
-      if (mounted)
-        setState(() {
-          remoteTips = values;
-          remoteLoaded = true;
-        });
-    } catch (_) {
-      if (mounted) setState(() => remoteLoaded = false);
-    } finally {
-      if (mounted) setState(() => loading = false);
-    }
-  }
-
-  @override
-  void dispose() {
-    controller.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final filtered = tips
-        .where((tip) => '${tip.$1}${tip.$2}'.contains(controller.text))
-        .toList();
+    final filtered = tips.where((tip) => '${tip.$1}${tip.$2}'.contains(query));
     return Scaffold(
-      appBar: AppBar(
-        title: const Text(
-          '操作提示',
-          style: TextStyle(fontWeight: FontWeight.w800),
-        ),
-        actions: [
-          if (widget.store?.authToken.isNotEmpty == true)
-            IconButton(
-              tooltip: '新建提示',
-              onPressed: _createRemoteTip,
-              icon: const Icon(Icons.add),
-            ),
-        ],
-      ),
+      appBar: AppBar(title: const Text('操作提示')),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(20, 4, 20, 30),
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
         children: [
           TextField(
-            controller: controller,
-            onChanged: (_) => setState(() {}),
+            onChanged: (value) => setState(() => query = value.trim()),
             decoration: const InputDecoration(
-              hintText: '搜索提示',
-              prefixIcon: Icon(Icons.search),
-            ),
+                hintText: '搜索提示', prefixIcon: Icon(Icons.search)),
           ),
           const SizedBox(height: 16),
-          if (loading) const LinearProgressIndicator(),
-          if (remoteLoaded && remoteTips.isNotEmpty) ...[
-            const Text('远程提示',
-                style: TextStyle(fontWeight: FontWeight.w800, color: _ink)),
-            const SizedBox(height: 8),
-            ...remoteTips
-                .where((tip) =>
-                    '${tip.title}${tip.excerpt}'.contains(controller.text))
-                .map(
-                  (tip) => Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: Card(
-                      child: ListTile(
-                        title: Text(tip.title,
-                            style:
-                                const TextStyle(fontWeight: FontWeight.w800)),
-                        subtitle: Text(tip.excerpt,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(color: _muted)),
-                        onTap: () => _showRemoteTip(tip),
-                        trailing: tip.editable
-                            ? PopupMenuButton<String>(
-                                onSelected: (value) {
-                                  if (value == 'edit') _editRemoteTip(tip);
-                                  if (value == 'delete') _deleteRemoteTip(tip);
-                                },
-                                itemBuilder: (context) => const [
-                                      PopupMenuItem(
-                                          value: 'edit', child: Text('编辑')),
-                                      PopupMenuItem(
-                                          value: 'delete', child: Text('删除'))
-                                    ])
-                            : null,
-                      ),
-                    ),
-                  ),
-                ),
-          ],
-          ...filtered.map(
-            (tip) => Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: Card(
-                child: ExpansionTile(
-                  title: Text(
-                    tip.$1,
-                    style: const TextStyle(fontWeight: FontWeight.w800),
-                  ),
-                  childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                  children: [
-                    Text(
-                      tip.$2,
-                      style: const TextStyle(color: _muted, height: 1.55),
-                    ),
-                  ],
-                ),
-              ),
+          if (filtered.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 32),
+              child: Center(child: Text('没有找到相关提示')),
             ),
-          ),
+          ...filtered.map((tip) => Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Card(
+                  child: ExpansionTile(
+                    title: Text(tip.$1),
+                    childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
+                    children: [
+                      Text(tip.$2,
+                          style: Theme.of(context).textTheme.bodyMedium)
+                    ],
+                  ),
+                ),
+              )),
         ],
       ),
     );
-  }
-
-  Future<void> _showRemoteTip(UsageTipSummary summary) async {
-    final store = widget.store;
-    if (store == null) return;
-    try {
-      final detail = await ShareApi(store.shareBaseUrl, token: store.authToken)
-          .usageTip(summary.id);
-      if (!mounted) return;
-      showDialog<void>(
-          context: context,
-          builder: (context) => AlertDialog(
-              title: Text(detail.title),
-              content: SingleChildScrollView(
-                  child: SelectableText(
-                      detail.htmlContent.isEmpty
-                          ? detail.excerpt
-                          : _htmlToPlainText(detail.htmlContent),
-                      style: const TextStyle(height: 1.6))),
-              actions: const [CloseButton()]));
-    } catch (error) {
-      if (mounted) _toast(context, '提示加载失败：$error');
-    }
-  }
-
-  Future<void> _editRemoteTip(UsageTipSummary summary) async {
-    final store = widget.store;
-    if (store == null) return;
-    UsageTipDetail detail;
-    try {
-      detail = await ShareApi(store.shareBaseUrl, token: store.authToken)
-          .usageTip(summary.id);
-    } catch (error) {
-      if (mounted) _toast(context, '提示加载失败：$error');
-      return;
-    }
-    final title = TextEditingController(text: detail.title);
-    final content = TextEditingController(
-        text: detail.htmlContent.isEmpty ? detail.excerpt : detail.htmlContent);
-    final result = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-                title: const Text('编辑提示'),
-                content: SizedBox(
-                    width: 480,
-                    child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      TextField(
-                          controller: title,
-                          decoration: const InputDecoration(labelText: '标题')),
-                      const SizedBox(height: 10),
-                      TextField(
-                          controller: content,
-                          minLines: 5,
-                          maxLines: 10,
-                          decoration: const InputDecoration(labelText: '内容'))
-                    ])),
-                actions: [
-                  TextButton(
-                      onPressed: () => Navigator.pop(context, false),
-                      child: const Text('取消')),
-                  TextButton(
-                      onPressed: () => _importWordInto(content),
-                      child: const Text('导入 Word')),
-                  FilledButton(
-                      onPressed: () => Navigator.pop(context, true),
-                      child: const Text('保存'))
-                ]));
-    if (result == true && title.text.trim().isNotEmpty) {
-      try {
-        await ShareApi(store.shareBaseUrl, token: store.authToken).saveUsageTip(
-            id: detail.id,
-            title: title.text.trim(),
-            htmlContent: content.text,
-            contributorQq: detail.contributorQq,
-            published: detail.published);
-        await _loadRemoteTips();
-      } catch (error) {
-        if (mounted) _toast(context, '保存失败：$error');
-      }
-    }
-    title.dispose();
-    content.dispose();
-  }
-
-  Future<void> _deleteRemoteTip(UsageTipSummary summary) async {
-    final store = widget.store;
-    if (store == null) return;
-    final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-                title: const Text('删除提示'),
-                content: Text('确定删除“${summary.title}”吗？'),
-                actions: [
-                  TextButton(
-                      onPressed: () => Navigator.pop(context, false),
-                      child: const Text('取消')),
-                  FilledButton(
-                      onPressed: () => Navigator.pop(context, true),
-                      child: const Text('删除'))
-                ]));
-    if (confirmed != true) return;
-    try {
-      await ShareApi(store.shareBaseUrl, token: store.authToken)
-          .deleteUsageTip(summary.id);
-      await _loadRemoteTips();
-    } catch (error) {
-      if (mounted) _toast(context, '删除失败：$error');
-    }
-  }
-
-  Future<void> _createRemoteTip() async {
-    final store = widget.store;
-    if (store == null) return;
-    final title = TextEditingController();
-    final content = TextEditingController();
-    final result = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-                title: const Text('新建提示'),
-                content: SizedBox(
-                    width: 480,
-                    child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      TextField(
-                          controller: title,
-                          decoration: const InputDecoration(labelText: '标题')),
-                      const SizedBox(height: 10),
-                      TextField(
-                          controller: content,
-                          minLines: 5,
-                          maxLines: 10,
-                          decoration: const InputDecoration(labelText: '内容'))
-                    ])),
-                actions: [
-                  TextButton(
-                      onPressed: () => Navigator.pop(context, false),
-                      child: const Text('取消')),
-                  TextButton(
-                      onPressed: () => _importWordInto(content),
-                      child: const Text('导入 Word')),
-                  FilledButton(
-                      onPressed: () => Navigator.pop(context, true),
-                      child: const Text('发布'))
-                ]));
-    if (result == true && title.text.trim().isNotEmpty) {
-      try {
-        await ShareApi(store.shareBaseUrl, token: store.authToken).saveUsageTip(
-            title: title.text.trim(),
-            htmlContent: content.text,
-            published: true);
-        await _loadRemoteTips();
-      } catch (error) {
-        if (mounted) _toast(context, '发布失败：$error');
-      }
-    }
-    title.dispose();
-    content.dispose();
-  }
-
-  Future<void> _importWordInto(TextEditingController content) async {
-    final store = widget.store;
-    if (store == null) return;
-    try {
-      final result = await const MethodChannel('schoolrun/platform')
-          .invokeMethod<Map<dynamic, dynamic>>('pickWord');
-      if (result == null) return;
-      final bytes = base64Decode(result['bytes'] as String? ?? '');
-      final imported =
-          await ShareApi(store.shareBaseUrl, token: store.authToken).importWord(
-              bytes: bytes,
-              filename: result['filename'] as String? ?? 'tip.docx');
-      content.text = imported['htmlContent'] ?? imported['plainText'] ?? '';
-      if (mounted) _toast(context, 'Word 内容已导入，请在编辑器中继续整理');
-      // The native picker/API result is intentionally kept at the API boundary;
-      // the dialog remains open only when the platform returns a usable result.
-      if (imported['htmlContent']?.isNotEmpty == true && mounted)
-        _toast(context, '已获得 ${imported['htmlContent']!.length} 个 HTML 字符');
-    } catch (error) {
-      if (mounted) _toast(context, 'Word 导入失败：$error');
-    }
   }
 }
 
@@ -5797,41 +4264,20 @@ String _formatDistance(double meters) => meters < 1000
 String _shortDate(DateTime date) =>
     '${date.month}/${date.day} ${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}';
 
+String _platformErrorMessage(PlatformException error, String fallback) {
+  final message = error.message?.trim();
+  return message == null || message.isEmpty ? fallback : message;
+}
+
 void _toast(BuildContext context, String message) =>
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
+        SnackBar(
+          content: Text(message.trim().isEmpty ? '操作未完成，请重试' : message),
+          behavior: SnackBarBehavior.floating,
+        ),
       );
-
-/// 极简 HTML → 纯文本，用于展示后端「使用提示」的富文本内容。
-/// 不引入 WebView/第三方渲染库：服务端存的是 Word 导入生成的简单 HTML，
-/// 去标签 + 保留段落/列表换行就足够可读。
-String _htmlToPlainText(String html) {
-  var text = html
-      .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
-      .replaceAll(RegExp(r'</p\s*>', caseSensitive: false), '\n\n')
-      .replaceAll(RegExp(r'</div\s*>', caseSensitive: false), '\n')
-      .replaceAll(RegExp(r'<li[^>]*>', caseSensitive: false), '• ')
-      .replaceAll(RegExp(r'</li\s*>', caseSensitive: false), '\n')
-      .replaceAll(RegExp(r'</h[1-6]\s*>', caseSensitive: false), '\n\n')
-      .replaceAll(RegExp(r'<[^>]+>'), '');
-  const entities = {
-    '&nbsp;': ' ',
-    '&amp;': '&',
-    '&lt;': '<',
-    '&gt;': '>',
-    '&quot;': '"',
-    '&#39;': "'",
-    '&#x27;': "'",
-    '&hellip;': '…',
-    '&mdash;': '—',
-    '&ldquo;': '“',
-    '&rdquo;': '”',
-  };
-  entities.forEach((key, value) => text = text.replaceAll(key, value));
-  return text.replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
-}
 
 Future<void> _showMockLocationStatus(BuildContext context) async {
   Map<dynamic, dynamic>? result;
@@ -5886,8 +4332,26 @@ Future<void> _showMockLocationStatus(BuildContext context) async {
   );
 }
 
-void _open(BuildContext context, Widget page) =>
-    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
+void _open(BuildContext context, Widget page) {
+  final reduceMotion = MediaQuery.disableAnimationsOf(context);
+  Navigator.of(context).push(PageRouteBuilder<void>(
+    transitionDuration: Duration(milliseconds: reduceMotion ? 0 : 260),
+    reverseTransitionDuration: Duration(milliseconds: reduceMotion ? 0 : 200),
+    pageBuilder: (_, __, ___) => page,
+    transitionsBuilder: (_, animation, __, child) {
+      final curved =
+          CurvedAnimation(parent: animation, curve: Curves.easeOutCubic);
+      return FadeTransition(
+        opacity: curved,
+        child: SlideTransition(
+          position: Tween(begin: const Offset(0, .025), end: Offset.zero)
+              .animate(curved),
+          child: child,
+        ),
+      );
+    },
+  ));
+}
 
 class RouteListTile extends StatelessWidget {
   const RouteListTile({
@@ -5904,63 +4368,42 @@ class RouteListTile extends StatelessWidget {
   final VoidCallback? onDelete;
 
   @override
-  Widget build(BuildContext context) => Card(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 13, 10, 13),
-          child: Row(
-            children: [
-              Container(
-                width: 42,
-                height: 42,
-                decoration: BoxDecoration(
-                  color: const Color(0xFFE4F0EB),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: const Icon(Icons.route, color: _teal),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      route.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w800,
-                        color: _ink,
-                      ),
-                    ),
-                    const SizedBox(height: 5),
-                    Text(
-                      '${route.points.length} 个点  ·  ${route.privacyMode ? '隐私路线' : '本地路线'}',
-                      style: const TextStyle(fontSize: 12, color: _muted),
-                    ),
-                  ],
-                ),
-              ),
-              if (onEdit != null)
-                IconButton(
-                  tooltip: '编辑路线',
-                  onPressed: onEdit,
-                  icon:
-                      const Icon(Icons.edit_outlined, size: 20, color: _muted),
-                ),
-              IconButton(
-                tooltip: '开始模拟',
-                onPressed: onRun,
-                icon: const Icon(Icons.play_arrow_rounded, color: _coral),
-              ),
-              if (onDelete != null)
-                IconButton(
-                  tooltip: '删除路线',
-                  onPressed: onDelete,
-                  icon:
-                      const Icon(Icons.delete_outline, size: 20, color: _muted),
-                ),
-            ],
-          ),
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Card(
+      child: ListTile(
+        leading: CircleAvatar(
+          backgroundColor: colors.primaryContainer,
+          foregroundColor: colors.primary,
+          child: const Icon(Icons.route_rounded),
         ),
-      );
+        title: Text(route.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+        subtitle: Text(
+            '${route.points.length} 个点 · ${route.privacyMode ? '隐私路线' : '本地路线'}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis),
+        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+          IconButton.filledTonal(
+            tooltip: '开始模拟',
+            onPressed: onRun,
+            icon: const Icon(Icons.play_arrow_rounded),
+          ),
+          if (onEdit != null || onDelete != null)
+            PopupMenuButton<String>(
+              tooltip: '路线操作',
+              onSelected: (value) {
+                if (value == 'edit') onEdit?.call();
+                if (value == 'delete') onDelete?.call();
+              },
+              itemBuilder: (context) => [
+                if (onEdit != null)
+                  const PopupMenuItem(value: 'edit', child: Text('编辑路线')),
+                if (onDelete != null)
+                  const PopupMenuItem(value: 'delete', child: Text('删除路线')),
+              ],
+            ),
+        ]),
+      ),
+    );
+  }
 }

@@ -2,6 +2,9 @@ package com.campusruntoolbox.flutter
 
 import android.content.Context
 import android.view.View
+import android.view.Gravity
+import android.widget.TextView
+import android.util.Log
 import com.baidu.mapapi.map.BaiduMap
 import com.baidu.mapapi.map.MapStatusUpdateFactory
 import com.baidu.mapapi.map.MapView
@@ -164,5 +167,38 @@ class BaiduMapPlatformView(
 
 class BaiduMapPlatformViewFactory(private val messenger: BinaryMessenger) : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
     override fun create(context: Context, viewId: Int, args: Any?): PlatformView =
-        BaiduMapPlatformView(context, messenger, viewId, args)
+        try {
+            BaiduMapPlatformView(context, messenger, viewId, args)
+        } catch (error: LinkageError) {
+            Log.e("RunToolBoxMap", "Map native library is unavailable", error)
+            UnavailableMapView(context, messenger, viewId)
+        } catch (error: Exception) {
+            Log.e("RunToolBoxMap", "Map could not be initialized", error)
+            UnavailableMapView(context, messenger, viewId)
+        }
+}
+
+private class UnavailableMapView(
+    context: Context,
+    messenger: BinaryMessenger,
+    id: Int,
+) : PlatformView {
+    private val channel = MethodChannel(messenger, "schoolrun/baidu_map_$id")
+    private val message = TextView(context).apply {
+        text = "地图不可用\n请检查地图服务及设备兼容性"
+        gravity = Gravity.CENTER
+        setPadding(24, 24, 24, 24)
+        setTextColor(android.graphics.Color.DKGRAY)
+        setBackgroundColor(android.graphics.Color.rgb(238, 242, 249))
+    }
+
+    init {
+        channel.setMethodCallHandler { _, result -> result.success(false) }
+    }
+
+    override fun getView(): View = message
+
+    override fun dispose() {
+        channel.setMethodCallHandler(null)
+    }
 }
