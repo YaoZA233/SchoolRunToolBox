@@ -1,16 +1,18 @@
 <div align="center">
 
+<img src="assets/app_icon.png" alt="RunToolBox 应用图标" width="112" height="112">
+
 # SchoolRunToolBox
 
 **校园跑路线模拟与 NFC 调试工具箱**
 
-Flutter + Android 原生混合实现：在百度地图上绘制路线、注入模拟定位、
-读取 / 模拟 NFC，并在设备上管理路线和配置。
+基于 Flutter 与 Android 原生能力构建的路线和 NFC 工具箱：在百度地图上绘制路线、
+模拟定位、读取 / 派发 NFC，并在设备本地管理路线、历史记录和配置。
 
-[![Flutter](https://img.shields.io/badge/Flutter-3.41%2B-02569B?logo=flutter&logoColor=white)](https://flutter.dev)
-[![Dart](https://img.shields.io/badge/Dart-3.11%2B-0175C2?logo=dart&logoColor=white)](https://dart.dev)
+[![Flutter](https://img.shields.io/badge/Flutter-3.47.6-02569B?logo=flutter&logoColor=white)](https://flutter.dev)
+[![Dart](https://img.shields.io/badge/Dart-3.13.5-0175C2?logo=dart&logoColor=white)](https://dart.dev)
 [![Android](https://img.shields.io/badge/Android-API%2024%2B-3DDC84?logo=android&logoColor=white)](https://developer.android.com)
-[![Tests](https://img.shields.io/badge/tests-11%20passed-brightgreen)](#测试)
+[![Tests](https://img.shields.io/badge/tests-39%20passed-brightgreen)](#测试)
 [![Version](https://img.shields.io/badge/version-2.1.1-blue)](pubspec.yaml)
 
 </div>
@@ -36,18 +38,23 @@ Flutter + Android 原生混合实现：在百度地图上绘制路线、注入�
 - [数据与隐私](#数据与隐私)
 - [第三方组件](#第三方组件)
 - [免责声明](#免责声明)
+- [项目与作者](#项目与作者)
+- [许可证](#许可证)
 
 ## 项目简介
 
-SchoolRunToolBox（应用名 **RunToolBox**）是一个 Android 端的路线与 NFC 工具箱：
+SchoolRunToolBox（应用名 **RunToolBox**）是一个 Android 端的路线与 NFC 工具箱。
+应用界面采用 **Material Design 3**，包含开始、地图、路线、NFC 和设置与工具等主要页面；
+路线、历史记录及配置保存在设备本地。
 
-- 在百度地图上取点、绘制、编辑校园跑路线；
+- 在百度地图上搜索地点、取点、绘制和编辑路线；
 - 用前台服务持续向系统注入模拟定位，并生成完整的 NMEA / 卫星状态；
 - 提供退出应用后仍可操作的路线悬浮小窗与系统悬浮摇杆；
-- 读取与模拟 NFC 标签；
+- 读取与派发 NFC 标签数据；
+- 在关于页面查看版本、作者及 GitHub / Gitee 仓库入口。
 
-项目没有引入第三方 Flutter 包，Dart 侧只依赖 Flutter SDK；地图、定位注入、
-NFC、悬浮窗等能力全部通过 `MethodChannel` / `EventChannel` 由 Android 原生层实现。
+Dart 界面使用 Flutter 与 `flutter_markdown_plus`；百度地图、模拟定位、NFC、
+悬浮窗等 Android 能力通过 `MethodChannel` / `EventChannel` 与原生层通信。
 
 ## 功能特性
 
@@ -88,8 +95,9 @@ NFC、悬浮窗等能力全部通过 `MethodChannel` / `EventChannel` 由 Androi
 
 ### 其他
 
-- 调试算法实验室：步频一致性实验、调试日志开关等。
-- 历史记录（默认保留 7 天，可调）、设置持久化、用户协议与免责声明。
+- 调试算法实验室：步频数据生成与一致性实验。
+- 历史记录保留时长可配置；设置、路线、NFC 配置和历史数据保存在本机。
+- 提供用户协议、免责声明、使用帮助和软件信息页面。
 
 ## 工作原理
 
@@ -304,16 +312,15 @@ SchoolRunToolBox/
 
 ```bash
 flutter analyze   # 静态分析：无 issue
-flutter test      # 单元测试：11 个用例全部通过
+flutter test      # Flutter 测试：当前版本 39 项通过
 ```
 
 测试覆盖：
 
-- BD-09 / WGS-84 往返转换误差；
-- 路线点 JSON 双坐标兼容与仅 WGS 反算；
-- 路线距离、按顺序插点；
-- 模拟速度、循环结束条件；
-- 真实步数联动阈值。
+- 坐标转换、路线数据兼容、路线距离与编辑算法；
+- 模拟引擎与定位启动流程；
+- Material 3 页面、设置和关键交互；
+- NFC、更新流程、提示信息及本地数据行为。
 
 ## 常见问题
 
@@ -368,7 +375,7 @@ flutter test      # 单元测试：11 个用例全部通过
 
 ## 数据与隐私
 
-- 路线、设置、历史、NFC 配置默认只保存在本机（`SharedPreferences`），不使用云端同步。
+- 路线、设置、历史记录和 NFC 配置默认保存在本机（`SharedPreferences`）。
 - 应用不包含统计、广告或第三方追踪 SDK。
 
 ## 第三方组件
@@ -377,6 +384,7 @@ flutter test      # 单元测试：11 个用例全部通过
 | --- | --- |
 | [百度地图 Android SDK](https://lbsyun.baidu.com/) 7.6.5 | 地图展示、取点、POI、定位；版权归北京百度网讯科技有限公司，遵循百度地图开放平台服务条款 |
 | Flutter / Material Icons | UI 框架与图标，遵循各自开源许可 |
+| [flutter_markdown_plus](https://pub.dev/packages/flutter_markdown_plus) | Markdown 内容渲染，遵循其开源许可 |
 
 仓库中的 `android/app/libs/` 仅用于本地构建，不代表对第三方 SDK 的再授权。
 
@@ -392,6 +400,12 @@ flutter test      # 单元测试：11 个用例全部通过
 - 冒充第三方应用、侵犯他人权益或其他违法违规用途。
 
 如果你所在的学校或组织禁止此类工具，请遵守其规定。使用即表示你已理解并同意上述条款。
+
+## 项目与作者
+
+- 作者：YaoZA233
+- GitHub：[YaoZA233/SchoolRunToolBox](https://github.com/YaoZA233/SchoolRunToolBox)
+- Gitee：[YaoZA233/SchoolRunToolBox](https://gitee.com/YaoZA233/SchoolRunToolBox)
 
 ## 许可证
 
