@@ -32,6 +32,73 @@ void main() {
     messenger.setMockMethodCallHandler(storage, null);
   });
 
+  testWidgets('simulation displays the route on a native map', (tester) async {
+    final store = AppStore();
+    await tester.pumpWidget(MaterialApp(
+        theme: appTheme, home: SimulationPage(store: store, route: route())));
+    expect(find.byType(AndroidView), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    store.dispose();
+  });
+
+  testWidgets('overlay commands pause and resume route advancement',
+      (tester) async {
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(platform, (call) async {
+      calls.add(call);
+      if (call.method == 'checkMockLocation') return {'allowed': true};
+      return true;
+    });
+    final store = AppStore();
+    await tester.pumpWidget(MaterialApp(
+        theme: appTheme, home: SimulationPage(store: store, route: route())));
+    await tester.tap(find.text('开始模拟'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+    final beforePause =
+        calls.where((call) => call.method == 'pushLocation').length;
+    expect(beforePause, greaterThan(1));
+
+    Future<void> command(String value) async {
+      await messenger.handlePlatformMessage(
+        'schoolrun/simulation_control',
+        const StandardMethodCodec().encodeMethodCall(MethodCall(value)),
+        (_) {},
+      );
+      await tester.pump();
+    }
+
+    await command('pause');
+    expect(find.text('继续模拟'), findsOneWidget);
+    expect(
+        (calls.lastWhere((call) => call.method == 'pushLocation').arguments
+            as Map)['speed'],
+        0.0);
+    expect(
+        (calls
+            .lastWhere((call) => call.method == 'updateRouteSimulation')
+            .arguments as Map)['isRunning'],
+        false);
+    final afterPause =
+        calls.where((call) => call.method == 'pushLocation').length;
+    await tester.pump(const Duration(seconds: 3));
+    expect(calls.where((call) => call.method == 'pushLocation').length,
+        afterPause);
+
+    await command('resume');
+    expect(find.text('暂停模拟'), findsOneWidget);
+    expect(
+        (calls
+            .lastWhere((call) => call.method == 'updateRouteSimulation')
+            .arguments as Map)['isRunning'],
+        true);
+    await tester.pump(const Duration(seconds: 2));
+    expect(calls.where((call) => call.method == 'pushLocation').length,
+        greaterThan(afterPause));
+    await tester.pumpWidget(const SizedBox());
+    store.dispose();
+  });
+
   testWidgets('start is disabled while the permission check is pending',
       (tester) async {
     final check = Completer<Map<String, bool>>();

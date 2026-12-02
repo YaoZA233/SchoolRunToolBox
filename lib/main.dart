@@ -17,14 +17,6 @@ const _coral = Color(0xFF4164AA);
 const _teal = Color(0xFF365DA8);
 const _line = Color(0xFFE2E7F0);
 
-/// 悬浮窗按键发来的模拟控制指令（`pause` / `resume`）。
-/// 原生侧收到广播后经 `schoolrun/platform` 的 `simulationControl` 转发到这里，
-/// 由正在运行模拟的页面消费——悬浮窗与模拟循环分处原生/Dart 两侧，只能靠这条流对齐状态。
-final StreamController<String> _overlayControlController =
-    StreamController<String>.broadcast();
-
-Stream<String> get _overlayControlEvents => _overlayControlController.stream;
-
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const SchoolRunApp());
@@ -164,11 +156,6 @@ class _AppShellState extends State<AppShell> {
     super.initState();
     const MethodChannel('schoolrun/platform')
         .setMethodCallHandler((call) async {
-      if (call.method == 'simulationControl') {
-        final command = call.arguments as String? ?? '';
-        if (command.isNotEmpty) _overlayControlController.add(command);
-        return null;
-      }
       if (call.method == 'overlayDestination') {
         final destination = call.arguments as String?;
         if (destination == 'history') {
@@ -1908,7 +1895,8 @@ class _SimulationPageState extends State<SimulationPage> {
   late RouteSimulationEngine engine;
   Timer? timer;
   StreamSubscription<dynamic>? sensorSubscription;
-  StreamSubscription<String>? overlayControlSubscription;
+  static const _simulationControl =
+      MethodChannel('schoolrun/simulation_control');
   SimulationFrame? frame;
   bool running = false;
   bool starting = false;
@@ -1937,14 +1925,12 @@ class _SimulationPageState extends State<SimulationPage> {
     }, onError: (_) {
       if (mounted) setState(() => sensorSummary = '传感器不可用');
     });
-    overlayControlSubscription =
-        _overlayControlEvents.listen(_handleOverlayCommand, onError: (error) {
-      // 悬浮窗广播偶发失败不应影响本页订阅。
+    _simulationControl.setMethodCallHandler((call) async {
+      _handleOverlayCommand(call.method);
     });
   }
 
-  /// 悬浮窗按键发来的指令。小窗自己不改按键状态，
-  /// 这里真正停/启计时器后再通过 updateRouteSimulation 把状态推回去。
+  /// 悬浮窗指令执行后，将实际模拟状态推回原生侧。
   void _handleOverlayCommand(String command) {
     if (!mounted || !running) return;
     if (command == 'pause' && !paused) {
@@ -1958,7 +1944,7 @@ class _SimulationPageState extends State<SimulationPage> {
   void dispose() {
     timer?.cancel();
     sensorSubscription?.cancel();
-    overlayControlSubscription?.cancel();
+    _simulationControl.setMethodCallHandler(null);
     widget.store.setSimulationRunning(false);
     _invoke('stopRouteSimulation');
     // 只在页面销毁时停掉模拟定位服务；暂停/完成都不停，
@@ -2042,13 +2028,20 @@ class _SimulationPageState extends State<SimulationPage> {
               height: 250,
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(20),
-                child: CustomPaint(
-                  painter: _SimulationPainter(
-                    points: widget.route.points,
-                    current: currentPoint,
-                    mask: masked,
-                  ),
-                ),
+                child: masked
+                    ? CustomPaint(
+                        painter: _SimulationPainter(
+                          points: widget.route.points,
+                          current: currentPoint,
+                          mask: true,
+                        ),
+                      )
+                    : _NativeBaiduMap(
+                        points: widget.route.points,
+                        currentLatitude: currentPoint?.latitude,
+                        currentLongitude: currentPoint?.longitude,
+                        onPoint: (_, __) {},
+                      ),
               ),
             ),
             const SizedBox(height: 14),

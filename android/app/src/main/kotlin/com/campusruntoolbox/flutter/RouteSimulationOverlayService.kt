@@ -49,6 +49,7 @@ class RouteSimulationOverlayService : Service() {
     private var resizeStartRawY = 0f
     private var resizeStartScale = 0.5f
     private var currentScale = 0.5f
+    private var requestedScale: Float? = null
     private val minScale = 0.35f
     private val maxScale = 0.90f
     private var buttonSize = 44
@@ -75,8 +76,15 @@ class RouteSimulationOverlayService : Service() {
             return START_NOT_STICKY
         }
         intent?.let {
-            currentScale = it.getFloatExtra("scale", currentScale).coerceIn(minScale, maxScale)
+            val previousScale = currentScale
+            val previousButtonSize = buttonSize
+            val scale = it.getFloatExtra("scale", currentScale).coerceIn(minScale, maxScale)
+            if (scale != requestedScale) {
+                currentScale = scale
+                requestedScale = scale
+            }
             buttonSize = it.getIntExtra("buttonSize", buttonSize).coerceIn(32, 72)
+            if (previousScale != currentScale || previousButtonSize != buttonSize) applyWindowSize()
             when (it.getStringExtra("action")) {
                 "show" -> {
                     val title = it.getStringExtra("title") ?: "路线模拟"
@@ -106,8 +114,6 @@ class RouteSimulationOverlayService : Service() {
                 "hide" -> hideWindow()
             }
         }
-        // 用户改了「小窗大小/按键高度」后立即生效，不必等下次浮出。
-        applyWindowSize()
         return START_STICKY
     }
 
@@ -128,9 +134,6 @@ class RouteSimulationOverlayService : Service() {
         }
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         val root = FrameLayout(this).apply {
-            isFocusable = true
-            isFocusableInTouchMode = true
-            requestFocus()
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#F7F9FC"))
                 cornerRadius = dp(18f)
@@ -155,8 +158,10 @@ class RouteSimulationOverlayService : Service() {
         container.addView(dragHandle, LinearLayout.LayoutParams(-1, dp(32f).toInt()))
         titleView = TextView(this).apply {
             text = title
-            setTextColor(Color.parseColor("#111111"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(Color.parseColor("#17233B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setOnTouchListener { _, event -> handleDrag(event) }
         }
         container.addView(titleView, LinearLayout.LayoutParams(-1, -2))
         // 地图用 height=0 + weight=1f 吃掉剩余空间，标题行和按键行都是 WRAP_CONTENT，
@@ -164,6 +169,7 @@ class RouteSimulationOverlayService : Service() {
         mapView = MapView(this).apply {
             showZoomControls(false)
             showScaleControl(false)
+            onCreate(this@RouteSimulationOverlayService, null)
         }
         container.addView(mapView, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(10f).toInt() })
         baiduMap = mapView?.map
@@ -182,32 +188,31 @@ class RouteSimulationOverlayService : Service() {
         this.controlRow = controlRow
         val buttonHeight = dp(buttonSize.toFloat()).toInt()
         pauseButton = buildButton("暂停", Color.parseColor("#1565C0")).apply {
-            setOnClickListener { sendBroadcast(Intent(MainActivity.ACTION_PAUSE_SIMULATION)) }
+            setOnClickListener { sendControl("pause") }
         }
         resumeButton = buildButton("继续", Color.parseColor("#2E7D32")).apply {
-            setOnClickListener { sendBroadcast(Intent(MainActivity.ACTION_RESUME_SIMULATION)) }
+            setOnClickListener { sendControl("resume") }
         }
         val margin = dp(4f).toInt()
         controlRow.addView(pauseButton, LinearLayout.LayoutParams(0, buttonHeight, 1f).apply { setMargins(0, 0, margin, 0) })
         controlRow.addView(resumeButton, LinearLayout.LayoutParams(0, buttonHeight, 1f).apply { setMargins(margin, 0, 0, 0) })
         container.addView(controlRow, LinearLayout.LayoutParams(-1, -2))
-        val resizeHandle = LinearLayout(this).apply {
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#B4B4B4"))
-                cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, dp(18f), dp(18f))
-            }
-            alpha = 0.5f
+        val resizeHandle = TextView(this).apply {
+            text = "拖动调整大小  ◢"
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setTextColor(Color.parseColor("#64748B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, 0, dp(4f).toInt(), 0)
+            setOnTouchListener { _, event -> handleResize(event) }
         }
-        resizeHandle.setOnTouchListener { _, event -> handleResize(event) }
-        root.addView(resizeHandle, FrameLayout.LayoutParams(dp(56f).toInt(), dp(56f).toInt(), Gravity.BOTTOM or Gravity.END))
+        container.addView(resizeHandle, LinearLayout.LayoutParams(-1, dp(28f).toInt()))
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE
         val displayWidth = resources.displayMetrics.widthPixels
         val width = (displayWidth * currentScale).toInt()
-        val height = maxOf((width * 0.72f).toInt(), dp(180f).toInt())
+        val height = maxOf((width * 0.85f).toInt(), dp((175 + buttonSize).toFloat()).toInt())
         params = WindowManager.LayoutParams(width, height, type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT).apply {
-            gravity = Gravity.TOP or Gravity.END
-            x = 20
+            gravity = Gravity.TOP or Gravity.START
+            x = maxOf(0, displayWidth - width - dp(12f).toInt())
             y = 100
         }
         windowManager?.addView(root, params)
@@ -277,8 +282,17 @@ class RouteSimulationOverlayService : Service() {
      *
      * 用 GONE/VISIBLE 切换时任何一次漏刷新都会让按键永久消失，那正是
      * "按键显示一直有问题"的成因。状态仍完全由 Dart 侧回传的 isRunning 驱动：
-     * 按键自己只发广播，不自改状态。
+     * 按键只发控制指令，不自改状态。
      */
+    private fun sendControl(command: String) {
+        val handler = (application as SchoolRunApplication).simulationControlHandler
+        if (handler == null) {
+            Toast.makeText(this, "模拟控制暂不可用，请返回应用重试", Toast.LENGTH_SHORT).show()
+        } else {
+            handler(command)
+        }
+    }
+
     private fun updateControlButtons() {
         setControlEnabled(pauseButton, isSimulationRunning)
         setControlEnabled(resumeButton, !isSimulationRunning)
@@ -311,10 +325,11 @@ class RouteSimulationOverlayService : Service() {
         val wm = windowManager ?: return
         val displayWidth = resources.displayMetrics.widthPixels
         val width = (displayWidth * currentScale).toInt()
-        val height = maxOf((width * 0.72f).toInt(), dp(180f).toInt())
+        val height = maxOf((width * 0.85f).toInt(), dp((175 + buttonSize).toFloat()).toInt())
         layout.width = width
         layout.height = height
         layout.x = layout.x.coerceIn(0, maxOf(0, displayWidth - width))
+        layout.y = layout.y.coerceIn(0, maxOf(0, resources.displayMetrics.heightPixels - height))
         try {
             wm.updateViewLayout(root, layout)
         } catch (_: Exception) {
@@ -355,7 +370,11 @@ class RouteSimulationOverlayService : Service() {
             MotionEvent.ACTION_MOVE -> {
                 val dx = event.rawX - downX; val dy = event.rawY - downY
                 if (!isDragging && (kotlin.math.abs(dx) > 15 || kotlin.math.abs(dy) > 15)) isDragging = true
-                if (isDragging) { layout.x = (startX - dx.toInt()).coerceAtLeast(0); layout.y = (startY + dy.toInt()).coerceAtLeast(0); try { wm.updateViewLayout(root, layout) } catch (_: Exception) { } }
+                if (isDragging) {
+                    layout.x = (startX + dx.toInt()).coerceIn(0, maxOf(0, resources.displayMetrics.widthPixels - layout.width))
+                    layout.y = (startY + dy.toInt()).coerceIn(0, maxOf(0, resources.displayMetrics.heightPixels - layout.height))
+                    try { wm.updateViewLayout(root, layout) } catch (_: Exception) { }
+                }
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { val was = isDragging; isDragging = false; return was }
@@ -364,18 +383,14 @@ class RouteSimulationOverlayService : Service() {
     }
 
     private fun handleResize(event: MotionEvent): Boolean {
-        val layout = params ?: return false
-        val root = rootView ?: return false
-        val wm = windowManager ?: return false
+        if (params == null || rootView == null || windowManager == null) return false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> { resizeStartRawX = event.rawX; resizeStartRawY = event.rawY; resizeStartScale = currentScale; return true }
             MotionEvent.ACTION_MOVE -> {
                 val dx = event.rawX - resizeStartRawX; val dy = event.rawY - resizeStartRawY
                 val dw = resources.displayMetrics.widthPixels.toFloat()
-                currentScale = (resizeStartScale + ((-dx) + dy) / maxOf(1f, dw)).coerceIn(minScale, maxScale)
-                val w = (dw * currentScale).toInt(); val h = maxOf((w * 0.72f).toInt(), dp(180f).toInt())
-                layout.width = w; layout.height = h; layout.x = maxOf(0, minOf(layout.x, dw.toInt() - w))
-                try { wm.updateViewLayout(root, layout); root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY)); root.layout(0, 0, w, h) } catch (_: Exception) { }
+                currentScale = (resizeStartScale + (dx + dy) / (2f * maxOf(1f, dw))).coerceIn(minScale, maxScale)
+                applyWindowSize()
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> return true

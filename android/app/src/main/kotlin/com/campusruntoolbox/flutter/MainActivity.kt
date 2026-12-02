@@ -2,9 +2,7 @@ package com.campusruntoolbox.flutter
 
 import android.app.AppOpsManager
 import android.content.Context
-import android.content.BroadcastReceiver
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
 import android.Manifest
@@ -102,7 +100,10 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     private var pendingRouteLongitude = 0.0
     private var routeOverlayScale = 0.58f
     private var routeOverlayButtonSize = 44
-    private var simulationControlReceiver: BroadcastReceiver? = null
+    private var simulationControlChannel: MethodChannel? = null
+    private val simulationControlHandler: (String) -> Unit = { command ->
+        simulationControlChannel?.invokeMethod(command, null)
+    }
 
     // 是否显示悬浮小窗，由 Dart 侧下发。
     private var floatingWindowEnabled = true
@@ -112,37 +113,8 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestRuntimePermissions()
-        registerSimulationControlReceiver()
+        (application as SchoolRunApplication).simulationControlHandler = simulationControlHandler
         updateManager.register()
-    }
-
-    /**
-     * 悬浮窗的暂停/继续按键发的是应用内广播，由这里接住转发给 Dart 侧的模拟循环。
-     * 悬浮窗自己不翻转按键状态——等 Dart 真的停了计时器再回推 isRunning 才刷新，
-     * 否则广播丢失时会留下"显示已暂停但其实在跑"的错误状态。
-     */
-    private fun registerSimulationControlReceiver() {
-        if (simulationControlReceiver != null) return
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context?, intent: Intent?) {
-                val command = when (intent?.action) {
-                    ACTION_PAUSE_SIMULATION -> "pause"
-                    ACTION_RESUME_SIMULATION -> "resume"
-                    else -> return
-                }
-                flutterPlatformChannel?.invokeMethod("simulationControl", command)
-            }
-        }
-        val filter = IntentFilter().apply {
-            addAction(ACTION_PAUSE_SIMULATION)
-            addAction(ACTION_RESUME_SIMULATION)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(receiver, filter)
-        }
-        simulationControlReceiver = receiver
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -195,6 +167,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
             }
         }
+        simulationControlChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "schoolrun/simulation_control")
         flutterPlatformChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, platformChannel)
         flutterPlatformChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
@@ -751,8 +724,9 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         stopSensors()
         stopLocation()
         stopNfcReader()
-        simulationControlReceiver?.let { runCatching { unregisterReceiver(it) } }
-        simulationControlReceiver = null
+        val app = application as SchoolRunApplication
+        if (app.simulationControlHandler === simulationControlHandler) app.simulationControlHandler = null
+        simulationControlChannel = null
         poiSearch?.destroy()
         geoCoder?.destroy()
         super.onDestroy()
@@ -1030,7 +1004,5 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     }
 
     companion object {
-        const val ACTION_PAUSE_SIMULATION = "com.campusruntoolbox.PAUSE_SIMULATION"
-        const val ACTION_RESUME_SIMULATION = "com.campusruntoolbox.RESUME_SIMULATION"
     }
 }

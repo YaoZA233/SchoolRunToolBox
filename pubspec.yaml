@@ -1,7 +1,7 @@
 name: schoolrun_flutter
 description: RunToolBox route and NFC toolkit.
 publish_to: "none"
-version: 2.1.1+20101
+version: 2.1.2+20102
 
 environment:
   sdk: ">=3.4.0 <4.0.0"
