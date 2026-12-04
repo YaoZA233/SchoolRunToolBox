@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.Manifest
 import android.nfc.NfcAdapter
 import android.nfc.NdefMessage
@@ -46,6 +47,7 @@ import com.baidu.mapapi.search.poi.PoiIndoorResult
 import com.baidu.mapapi.search.poi.PoiResult
 import com.baidu.mapapi.search.poi.PoiSearch
 import androidx.annotation.NonNull
+import androidx.core.app.NotificationManagerCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -100,6 +102,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     private var pendingRouteLongitude = 0.0
     private var routeOverlayScale = 0.58f
     private var routeOverlayButtonSize = 44
+    private var setupChannel: MethodChannel? = null
     private var simulationControlChannel: MethodChannel? = null
     private val simulationControlHandler: (String) -> Unit = { command ->
         simulationControlChannel?.invokeMethod(command, null)
@@ -112,7 +115,6 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestRuntimePermissions()
         (application as SchoolRunApplication).simulationControlHandler = simulationControlHandler
         updateManager.register()
     }
@@ -129,23 +131,6 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         ) {
             readNfcIntent()?.let { emitNfcPayload(it) }
         }
-    }
-
-    private fun requestRuntimePermissions() {
-        val permissions = mutableListOf(
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION,
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            permissions.add(Manifest.permission.ACTIVITY_RECOGNITION)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        val missing = permissions.filter {
-            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 7001)
     }
 
     override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
@@ -167,6 +152,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
             }
         }
+        setupChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "schoolrun/setup")
         simulationControlChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "schoolrun/simulation_control")
         flutterPlatformChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, platformChannel)
         flutterPlatformChannel?.setMethodCallHandler { call, result ->
@@ -225,12 +211,21 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                 "updateRouteSimulation" -> result.success(updateRouteSimulation(call))
                 "stopRouteSimulation" -> result.success(stopRouteSimulation())
                 "openOverlayPermission" -> {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${this.packageName}")))
-                    }
-                    result.success(true)
+                    result.success(try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                        }
+                        true
+                    } catch (_: Exception) { false })
                 }
-                "startLocation" -> result.success(startLocation())
+                "startLocation" -> {
+                    if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                        requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 7001)
+                        result.success(false)
+                    } else {
+                        result.success(startLocation())
+                    }
+                }
                 "stopLocation" -> {
                     stopLocation()
                     result.success(true)
@@ -269,6 +264,49 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                 "stopNfcReader" -> {
                     stopNfcReader()
                     result.success(true)
+                }
+                "getSetupStatus" -> {
+                    val locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                    val locationEnabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        locationManager.isLocationEnabled
+                    } else {
+                        locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                            locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+                    }
+                    val mock = checkMockLocationState()
+                    val nfc = NfcAdapter.getDefaultAdapter(this)
+                    result.success(mapOf(
+                        "locationPermission" to (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED),
+                        "locationEnabled" to locationEnabled,
+                        "mockLocation" to (mock["allowed"] == true),
+                        "developerOptions" to (mock["developerOptions"] == true),
+                        "overlay" to hasOverlayPermission(),
+                        "activityRecognition" to (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || checkSelfPermission(Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED),
+                        "notifications" to NotificationManagerCompat.from(this).areNotificationsEnabled(),
+                        "notificationRequestAvailable" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU),
+                        "nfcAvailable" to (nfc != null),
+                        "nfcEnabled" to (nfc?.isEnabled == true),
+                    ))
+                }
+                "requestLocationPermission", "requestActivityPermission", "requestNotificationPermission" -> {
+                    val permissions = when (call.method) {
+                        "requestLocationPermission" -> arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                        "requestActivityPermission" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) arrayOf(Manifest.permission.ACTIVITY_RECOGNITION) else emptyArray()
+                        else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) arrayOf(Manifest.permission.POST_NOTIFICATIONS) else emptyArray()
+                    }
+                    if (permissions.isNotEmpty()) requestPermissions(permissions, 7001)
+                    result.success(true)
+                }
+                "openLocationSettings", "openNfcSettings", "openDeviceInfoSettings" -> {
+                    val action = when (call.method) {
+                        "openLocationSettings" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+                        "openNfcSettings" -> Settings.ACTION_NFC_SETTINGS
+                        else -> Settings.ACTION_DEVICE_INFO_SETTINGS
+                    }
+                    result.success(try {
+                        startActivity(Intent(action))
+                        true
+                    } catch (_: Exception) { false })
                 }
                 "checkMockLocation" -> result.success(checkMockLocationState())
                 "openMockLocationSettings" -> {
@@ -727,6 +765,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         val app = application as SchoolRunApplication
         if (app.simulationControlHandler === simulationControlHandler) app.simulationControlHandler = null
         simulationControlChannel = null
+        setupChannel = null
         poiSearch?.destroy()
         geoCoder?.destroy()
         super.onDestroy()
@@ -735,6 +774,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         updateManager.onPermissionResult(requestCode, grantResults)
+        if (requestCode == 7001) setupChannel?.invokeMethod("permissionsChanged", null)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

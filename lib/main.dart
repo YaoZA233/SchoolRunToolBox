@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'getting_started.dart';
 import 'models.dart';
 import 'route_engine.dart';
 import 'store.dart';
@@ -149,6 +150,7 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> {
   int index = 0;
   bool _consentShown = false;
+  bool _onboardingShown = false;
   final _nfcPageKey = GlobalKey<_NfcPageState>();
 
   @override
@@ -202,7 +204,10 @@ class _AppShellState extends State<AppShell> {
       });
       return;
     }
-    if (widget.store.legalAccepted) return;
+    if (widget.store.legalAccepted) {
+      _showOnboardingIfNeeded();
+      return;
+    }
     _showConsent();
   }
 
@@ -250,9 +255,20 @@ class _AppShellState extends State<AppShell> {
     );
     if (accepted == true) {
       await widget.store.acceptLegal();
+      if (mounted) await _showOnboardingIfNeeded();
     } else {
       _consentShown = false;
     }
+  }
+
+  Future<void> _showOnboardingIfNeeded() async {
+    if (!mounted || _onboardingShown || widget.store.onboardingComplete) return;
+    _onboardingShown = true;
+    final openRoutes = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(builder: (_) => const GettingStartedPage()),
+    );
+    await widget.store.completeOnboarding();
+    if (mounted && openRoutes == true) _selectTab(2);
   }
 
   void _selectTab(int value) {
@@ -380,6 +396,21 @@ class HomePage extends StatelessWidget {
               style: theme.textTheme.bodyMedium
                   ?.copyWith(color: colors.onSurfaceVariant)),
           const SizedBox(height: 20),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.explore_outlined),
+              title: const Text('开始使用与权限'),
+              subtitle: const Text('查看操作步骤和系统设置'),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: () async {
+                final openRoutes = await Navigator.of(context).push<bool>(
+                  MaterialPageRoute(builder: (_) => const GettingStartedPage()),
+                );
+                if (context.mounted && openRoutes == true) onNavigate(2);
+              },
+            ),
+          ),
+          const SizedBox(height: 12),
           Material(
             color: colors.surfaceContainerLow,
             borderRadius: BorderRadius.circular(20),
@@ -1524,7 +1555,7 @@ class _RouteEditorPageState extends State<RouteEditorPage> {
       final started = await const MethodChannel('schoolrun/platform')
           .invokeMethod<bool>('startLocation');
       if (started != true) {
-        if (mounted) _toast(context, '定位服务不可用');
+        if (mounted) _toast(context, '请检查定位权限，授权后重新开始录制');
         return;
       }
     } on PlatformException catch (error) {
@@ -3675,6 +3706,26 @@ class SettingsPage extends StatelessWidget {
         body: ListView(
           padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
           children: [
+            _SettingsSection(
+              title: '使用指南',
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.menu_book_outlined),
+                  title: const Text('回顾教程'),
+                  subtitle: const Text('查看入门步骤和系统权限'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    final openRoutes = await Navigator.of(context).push<bool>(
+                      MaterialPageRoute(
+                          builder: (_) => const GettingStartedPage()),
+                    );
+                    if (context.mounted && openRoutes == true) {
+                      _open(context, RouteLibraryPage(store: store));
+                    }
+                  },
+                ),
+              ],
+            ),
             _SettingsSection(
               title: '模拟偏好',
               children: [

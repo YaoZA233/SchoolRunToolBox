@@ -35,6 +35,7 @@ class AppStore extends ChangeNotifier {
   double longitudeOffset = 0;
   bool loaded = false;
   bool legalAccepted = false;
+  bool onboardingComplete = false;
   String updateSource = 'gitee';
   bool logDisabled = false;
   int historyExpirationDays = 7;
@@ -117,6 +118,8 @@ class AppStore extends ChangeNotifier {
     lastRouteId = json['lastRouteId'] as String? ?? '';
     completionPending = json['completionPending'] as bool? ?? false;
     legalAccepted = json['legalAccepted'] as bool? ?? false;
+    // 已使用过旧版本的用户可以从首页主动查看教程。
+    onboardingComplete = json['onboardingComplete'] as bool? ?? legalAccepted;
     updateSource = json['updateSource'] == 'github' ? 'github' : 'gitee';
     logDisabled = json['logDisabled'] as bool? ?? false;
     historyExpirationDays =
@@ -151,6 +154,7 @@ class AppStore extends ChangeNotifier {
         'lastRouteId': lastRouteId,
         'completionPending': completionPending,
         'legalAccepted': legalAccepted,
+        'onboardingComplete': onboardingComplete,
         'updateSource': updateSource,
         'logDisabled': logDisabled,
         'historyExpirationDays': historyExpirationDays,
@@ -264,6 +268,12 @@ class AppStore extends ChangeNotifier {
 
   Future<void> acceptLegal() async {
     legalAccepted = true;
+    notifyListeners();
+    await _persist();
+  }
+
+  Future<void> completeOnboarding() async {
+    onboardingComplete = true;
     notifyListeners();
     await _persist();
   }

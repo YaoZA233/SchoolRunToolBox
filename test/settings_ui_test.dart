@@ -47,6 +47,27 @@ void main() {
     restored.dispose();
   });
 
+  testWidgets('settings tutorial can open the route library', (tester) async {
+    const platform = MethodChannel('schoolrun/platform');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(platform, (_) async => <String, bool>{});
+    addTearDown(() => TestDefaultBinaryMessengerBinding.instance
+        .defaultBinaryMessenger.setMockMethodCallHandler(platform, null));
+    final store = AppStore();
+    await tester.pumpWidget(MaterialApp(home: SettingsPage(store: store)));
+    await tester.tap(find.text('回顾教程'));
+    await tester.pumpAndSettle();
+    expect(find.text('从一条路线开始'), findsOneWidget);
+    await tester.tap(find.text('前往路线库'));
+    await tester.pumpAndSettle();
+    expect(find.text('暂无本地路线'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('回顾教程'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    store.dispose();
+  });
+
   testWidgets('history updates while its page is open', (tester) async {
     final store = AppStore();
     await tester.pumpWidget(MaterialApp(home: HistoryPage(store: store)));
