@@ -25,6 +25,7 @@
 ## 目录
 
 - [项目简介](#项目简介)
+- [应用界面](#应用界面)
 - [功能特性](#功能特性)
 - [工作原理](#工作原理)
 - [环境要求](#环境要求)
@@ -55,6 +56,16 @@ SchoolRunToolBox（应用名 **RunToolBox**）是一个 Android 端的路线与 
 
 Dart 界面使用 Flutter 与 `flutter_markdown_plus`；百度地图、模拟定位、NFC、
 悬浮窗等 Android 能力通过 `MethodChannel` / `EventChannel` 与原生层通信。
+
+## 应用界面
+
+| 工作台 | 地图工作台 |
+| --- | --- |
+| <img src="debug_img/Screenshot_20261214_230203_com_campusruntoolbox_.jpg" alt="RunToolBox 工作台" width="280"> | <img src="debug_img/Screenshot_20261214_230224_com_campusruntoolbox_.jpg" alt="地图工作台" width="280"> |
+
+| NFC 工具 | 设置与工具 |
+| --- | --- |
+| <img src="debug_img/Screenshot_20261214_230230_com_campusruntoolbox_.jpg" alt="NFC 工具" width="280"> | <img src="debug_img/Screenshot_20261214_230238_com_campusruntoolbox_.jpg" alt="设置与工具" width="280"> |
 
 ## 功能特性
 
@@ -280,6 +291,7 @@ SchoolRunToolBox/
 │   └── key.properties.example
 ├── docs/
 │   └── coordinate-system.md       # 坐标系约定与偏差修复记录
+├── debug_img/                     # README 应用界面截图
 ├── analysis_options.yaml
 ├── pubspec.yaml
 └── README.md
